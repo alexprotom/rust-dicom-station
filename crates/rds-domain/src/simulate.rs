@@ -194,6 +194,8 @@ pub fn generate_transformed_study(
         .reduce(|| (i16::MAX, i16::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1)));
     let volume = Volume {
         data,
+        // Sampled in the source's stored units: the same map.
+        rescale: vol.rescale,
         dims: vol.dims,
         spacing: vol.spacing,
         origin: vol.origin,
@@ -346,6 +348,11 @@ pub fn generate_transformed_study(
             series_number: None,
             temporal_id: None,
             suv_bw: None,
+            rescale_type: src
+                .series
+                .first()
+                .map(|s| s.rescale_type.clone())
+                .unwrap_or_default(),
             frame_of_reference_uid: volume.frame_of_reference_uid.clone(),
             series_datetime: String::new(),
             files: Vec::new(),

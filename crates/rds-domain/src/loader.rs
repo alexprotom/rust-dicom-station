@@ -23,7 +23,7 @@ use crate::rtplan::{self, PlanInfo};
 use crate::rtstruct::{self, StructureSet};
 // SOP Class UID fallbacks for RT objects (when Modality is absent).
 use crate::sop::{SOP_RTDOSE, SOP_RTIONPLAN, SOP_RTPLAN, SOP_RTSTRUCT};
-use crate::volume::Volume;
+use crate::volume::{Rescale, Volume};
 
 // ---------------------------------------------------------------------------
 // Safe element extraction helpers (missing/malformed tags never panic).
@@ -231,6 +231,11 @@ pub struct SeriesInfo {
     /// body-weight SUV. `None` unless the header carries everything it
     /// takes ([`suv_bw_factor`]).
     pub suv_bw: Option<f64>,
+    /// Rescale Type (0028,1054) of the first slice, as written: `HU`,
+    /// `RSP`, `US`..., empty when absent. A CT says what its values are
+    /// here when they are not Hounsfield units ([`SeriesInfo::hounsfield`]);
+    /// what the status bar names them by ([`SeriesInfo::unit`]).
+    pub rescale_type: String,
     /// Frame of Reference UID (0020,0052) of the first slice: what the RT
     /// objects drawn on this series must share. Every series has its own,
     /// so it is asked of the series a structure set references, never of
@@ -286,6 +291,41 @@ impl SeriesInfo {
             &self.patient_name
         } else {
             "?"
+        }
+    }
+
+    /// Hounsfield units: what the CT window presets, the HU readout and
+    /// every HU threshold are for ([`hounsfield`]).
+    pub fn hounsfield(&self) -> bool {
+        hounsfield(&self.modality, &self.rescale_type)
+    }
+
+    /// What a value of this series is named by: its Rescale Type where that
+    /// names one (`US` is "unspecified"), `HU` for any other CT, nothing
+    /// for the rest (an MR's numbers are the scanner's own).
+    pub fn unit(&self) -> &str {
+        let t = self.rescale_type.trim();
+        if !t.is_empty() && !t.eq_ignore_ascii_case("US") {
+            t
+        } else if self.modality.trim().eq_ignore_ascii_case("CT") {
+            "HU"
+        } else {
+            ""
+        }
+    }
+
+    /// What decides which window a series shares with another on screen
+    /// and which presets it takes: its modality, with its unit when that is
+    /// not Hounsfield (`CT`, `CT RSP`, `MR`, `PT`). A proton CT in RSP and
+    /// an x-ray CT in HU are both Modality CT, and one window for both would
+    /// be meaningless on one of them.
+    pub fn window_kind(&self) -> String {
+        let m = self.modality.trim().to_uppercase();
+        let unit = self.unit();
+        if self.hounsfield() || unit.is_empty() {
+            m
+        } else {
+            format!("{m} {}", unit.to_uppercase())
         }
     }
 
@@ -714,6 +754,7 @@ fn load_files_with(
         series_number: Option<i64>,
         temporal_id: Option<i64>,
         suv_bw: Option<f64>,
+        rescale_type: String,
         for_uid: String,
         datetime: String,
         has_geometry: bool,
@@ -735,6 +776,7 @@ fn load_files_with(
             let series_number = i32_of(&obj, tags::SERIES_NUMBER).map(i64::from);
             let temporal_id = i32_of(&obj, tags::TEMPORAL_POSITION_IDENTIFIER).map(i64::from);
             let suv_bw = (modality == "PT").then(|| suv_factor_of(&obj)).flatten();
+            let rescale_type = str_of(&obj, tags::RESCALE_TYPE).unwrap_or_default();
             let for_uid = str_of(&obj, tags::FRAME_OF_REFERENCE_UID).unwrap_or_default();
             let datetime = first_datetime(
                 &obj,
@@ -769,6 +811,7 @@ fn load_files_with(
                 series_number,
                 temporal_id,
                 suv_bw,
+                rescale_type,
                 for_uid,
                 datetime,
                 has_geometry,
@@ -883,6 +926,7 @@ fn load_files_with(
                         series_number: s.series_number,
                         temporal_id: s.temporal_id,
                         suv_bw: s.suv_bw,
+                        rescale_type: s.rescale_type.clone(),
                         frame_of_reference_uid: s.for_uid.clone(),
                         series_datetime: s.datetime.clone(),
                         files: vec![s.path.clone()],
@@ -1399,6 +1443,56 @@ fn for_warnings(
     out
 }
 
+/// Hounsfield units: a CT whose Rescale Type (0028,1054) is absent or
+/// `HU`. The CT Image module asks for the type exactly when the values are
+/// something else, so a CT that says `RSP` (a proton CT's relative stopping
+/// power) or `ED` is not Hounsfield, whatever its Modality.
+pub fn hounsfield(modality: &str, rescale_type: &str) -> bool {
+    let t = rescale_type.trim();
+    modality.trim().eq_ignore_ascii_case("CT") && (t.is_empty() || t.eq_ignore_ascii_case("HU"))
+}
+
+/// Whether a series keeps its files' stored integers and their Rescale
+/// (see [`crate::volume::Rescale`]) when its values are finer than one
+/// unit, instead of rounding them to whole units. Everything but a
+/// Hounsfield CT, whose readers all take `data` as whole HU, and an MR,
+/// whose numbers the engines read as they are (TotalSynth clips them at
+/// fixed values) and whose slopes below 1 lose nothing that matters.
+fn keeps_stored_values(modality: &str, rescale_type: &str) -> bool {
+    !hounsfield(modality, rescale_type) && !modality.trim().eq_ignore_ascii_case("MR")
+}
+
+/// The Rescale under which this image's stored integers go into the volume
+/// as they are, and the shift that makes them fit an `i16`: `Some` when the
+/// slope is between 0 and 1 (whole units would merge stored values) and the
+/// same for every frame. Unsigned 16-bit values are moved down by 32768,
+/// the intercept up by as much.
+fn stored_rescale(decoded: &dicom_pixeldata::DecodedPixelData<'_>) -> Option<(Rescale, i32)> {
+    let rescales = decoded.rescale().ok()?;
+    let r = rescales.first()?;
+    if rescales
+        .iter()
+        .any(|o| o.slope != r.slope || o.intercept != r.intercept)
+        || !(r.slope > 0.0 && r.slope < 1.0)
+        || !r.intercept.is_finite()
+    {
+        return None;
+    }
+    let unsigned = decoded.pixel_representation() == dicom_pixeldata::PixelRepresentation::Unsigned;
+    let shift = if unsigned && decoded.bits_stored() > 15 {
+        32768
+    } else {
+        0
+    };
+    Some((
+        Rescale {
+            slope: r.slope,
+            intercept: r.intercept + f64::from(shift) * r.slope,
+        },
+        shift,
+    ))
+}
+
 /// Fully load one image series into a `Volume` (parallel decode).
 /// Does the modality LUT of this image map every stored value onto an
 /// integer that fits an `i16`? Then the pixels can be converted straight
@@ -1597,9 +1691,14 @@ pub fn load_series_volume(
         /// hot in cache instead of by a second serial pass over the volume.
         min: i16,
         max: i16,
+        /// What `data` stands for: the identity for whole units, the file's
+        /// own map where its stored integers were kept.
+        rescale: Rescale,
     }
 
     let opts = ConvertOptions::new().with_modality_lut(ModalityLutOption::Default);
+    let raw_opts = ConvertOptions::new().with_modality_lut(ModalityLutOption::None);
+    let keep_stored = keeps_stored_values(&series.modality, &series.rescale_type);
 
     let results: Vec<Result<SliceRec>> = series
         .files
@@ -1620,7 +1719,24 @@ pub fn load_series_volume(
                     path.display()
                 );
             }
-            let mut data: Vec<i16> = if integral_rescale(&decoded) {
+            let stored = if keep_stored {
+                stored_rescale(&decoded)
+            } else {
+                None
+            };
+            let mut rescale = Rescale::IDENTITY;
+            let mut data: Vec<i16> = if let Some((r, shift)) = stored {
+                // Values finer than one unit that are not HU - a proton
+                // CT's RSP at a slope of 0.001: the stored integers go in as
+                // they are, exact, and the map with them.
+                rescale = r;
+                let raw: Vec<i32> = decoded
+                    .to_vec_with_options(&raw_opts)
+                    .with_context(|| format!("convert pixels of {}", path.display()))?;
+                raw.iter()
+                    .map(|&v| (v - shift).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
+                    .collect()
+            } else if integral_rescale(&decoded) {
                 // The common case - a CT with slope 1 and an integer
                 // intercept, or no rescale at all: the modality LUT lands
                 // exactly on integers, so the pixels go straight into the
@@ -1655,6 +1771,7 @@ pub fn load_series_volume(
                 data,
                 min,
                 max,
+                rescale,
             })
         })
         .collect();
@@ -1674,6 +1791,29 @@ pub fn load_series_volume(
     let slice_spacing = stack_slices(&mut slices, |s| &s.geom, &mut warnings);
     let nz = slices.len();
 
+    // One volume, one map. Slices may each carry their own Rescale; where
+    // they do not all agree on the first one's, the kept slices are put into
+    // whole units after all - what every slice would have been without
+    // keeping (`round(raw * slope + intercept)`).
+    let rescale = slices[0].rescale;
+    if slices.iter().any(|s| s.rescale != rescale) {
+        for s in slices.iter_mut().filter(|s| !s.rescale.is_identity()) {
+            let r = s.rescale;
+            for v in &mut s.data {
+                *v = r
+                    .value(f64::from(*v))
+                    .round()
+                    .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+            }
+            (s.min, s.max) = s
+                .data
+                .iter()
+                .fold((i16::MAX, i16::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+            s.rescale = Rescale::IDENTITY;
+        }
+    }
+    let rescale = slices[0].rescale;
+
     // The slices go into the volume by value, each pixel buffer freed as
     // soon as it has been copied, so the decoded slices and the contiguous
     // volume are never both whole at once (at 512 × 512 × 300 that would be
@@ -1685,6 +1825,7 @@ pub fn load_series_volume(
         data: first_data,
         min: mut min_v,
         max: mut max_v,
+        rescale: _,
     }) = slices.next()
     else {
         bail!("No slices of the series could be decoded");
@@ -1702,6 +1843,7 @@ pub fn load_series_volume(
 
     let volume = Volume {
         data,
+        rescale,
         dims: [nx, ny, nz],
         spacing: [first.spacing[0], first.spacing[1], slice_spacing],
         origin: first.pos,
@@ -1715,7 +1857,7 @@ pub fn load_series_volume(
 
     let default_window = first
         .window
-        .unwrap_or_else(|| default_window_for(&series.modality, &volume.data));
+        .unwrap_or_else(|| default_window_for(series.hounsfield(), &volume));
 
     Ok((volume, default_window, warnings))
 }
@@ -1861,14 +2003,17 @@ pub fn merge_study(dest: &mut LoadedStudy, src: LoadedStudy) -> Vec<String> {
 }
 
 /// The window a series comes up with when its files name none: the soft
-/// tissue window for a CT (Hounsfield units are a fixed scale), and for a
-/// modality without one (MR, PET) the 1st to the 99th percentile of its
-/// values, which leaves out the odd bright voxel that would otherwise
-/// darken the whole image.
-fn default_window_for(modality: &str, data: &[i16]) -> (f32, f32) {
-    match modality {
-        "CT" => (40.0, 400.0),
-        _ => percentile_windows(data, &[(1.0, 99.0)])[0],
+/// tissue window for a Hounsfield CT (a fixed scale), and for anything else
+/// (MR, PET, a CT in RSP) the 1st to the 99th percentile of its values,
+/// which leaves out the odd bright voxel that would otherwise darken the
+/// whole image.
+fn default_window_for(hounsfield: bool, volume: &Volume) -> (f32, f32) {
+    if hounsfield {
+        (40.0, 400.0)
+    } else {
+        volume
+            .rescale
+            .window_from_raw(percentile_windows(&volume.data, &[(1.0, 99.0)])[0])
     }
 }
 
@@ -1933,7 +2078,10 @@ mod tests {
         assert!((c - 600.0).abs() < 15.0, "centred on the tissue: {c}");
         assert!((width - 980.0).abs() < 15.0, "1 to 99 %: {width}");
         assert_eq!(w[1].0 + w[1].1 / 2.0, 30000.0, "100 % is the outlier");
-        assert_eq!(default_window_for("CT", &data), (40.0, 400.0));
+        let mut vol = Volume::empty();
+        vol.data = data.clone();
+        assert_eq!(default_window_for(true, &vol), (40.0, 400.0));
+        assert_eq!(default_window_for(false, &vol), w[0]);
         assert_eq!(percentile_windows(&[], &[(1.0, 99.0)]), vec![(0.0, 1.0)]);
     }
 

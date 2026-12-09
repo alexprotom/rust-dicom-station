@@ -57,6 +57,7 @@ fn make_volume(n: usize, spacing: f64, f: impl Fn(Vec3) -> f32 + Sync) -> Volume
         }
     }
     Volume {
+        rescale: rust_dicom_station::volume::Rescale::IDENTITY,
         data,
         dims: [n, n, n],
         spacing: [spacing; 3],
@@ -778,6 +779,7 @@ mod shapes {
     /// An image of zeros: `n³` voxels at `spacing`, voxel 0 at `origin`.
     pub fn blank(n: usize, spacing: f64, origin: Vec3) -> Volume {
         Volume {
+            rescale: rust_dicom_station::volume::Rescale::IDENTITY,
             data: vec![0i16; n * n * n],
             dims: [n, n, n],
             spacing: [spacing; 3],

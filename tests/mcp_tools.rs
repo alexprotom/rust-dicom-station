@@ -1124,15 +1124,29 @@ fn a_posture_template_gathers_samples_and_predicts_one_scan() {
     assert!(again.get("file").is_none(), "{again}");
 
     // One more scan, predicted by the template's path.
-    let [a, _] = phantom("new", 40.0);
+    let [a, b] = phantom("new", 40.0);
     let h = handle(&call(c, "open_dataset", json!({"path": a})));
+    let hb = handle(&call(c, "open_dataset", json!({"path": b})));
     let pr = call(
         c,
         "predict_posture",
         json!({"dataset": h, "template": file, "lattice_mm": 10.0, "analysis_mm": 3.0,
-               "write": true, "export_t": 1.0}),
+               "write": true, "export_t": 1.0, "truth": hb}),
     );
     assert_eq!(pr["template"]["patients"], 4, "{pr}");
+    // Checked against that phantom's own second scan: the turned bone is
+    // nearer it than no motion leaves it, and so is the image.
+    let check = &pr["check"];
+    let (dice, still) = (
+        check["bones"]["dice"].as_f64().unwrap(),
+        check["bones"]["dice_no_motion"].as_f64().unwrap(),
+    );
+    assert!(dice > still, "{check}");
+    assert!(
+        check["image"]["mae_hu"].as_f64().unwrap()
+            < check["image_no_motion"]["mae_hu"].as_f64().unwrap(),
+        "{check}"
+    );
     let turned = pr["bodies"]
         .as_array()
         .unwrap()

@@ -1822,6 +1822,7 @@ mod tests {
             })
             .collect();
         let vol = crate::volume::Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
             data,
             dims: g.dims,
             spacing: g.spacing,

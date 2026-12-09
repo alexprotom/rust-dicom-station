@@ -1953,6 +1953,9 @@ fn render_series(
                 study.default_window,
             );
             dicom_export::apply(&mut o, &ident);
+            if let Some(unit) = dicom_export::unit_of_written(&vol, src) {
+                dicom_export::put_str(&mut o, tags::RESCALE_TYPE, dicom_core::VR::LO, unit);
+            }
             // 4D: the phase a series belongs to is an attribute of its images.
             if let Some(t) = src.temporal_id {
                 dicom_export::put_is(&mut o, tags::TEMPORAL_POSITION_IDENTIFIER, t);

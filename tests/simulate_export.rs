@@ -2,6 +2,8 @@
 //! load synthetic study → apply known transform → verify in-memory result →
 //! export as DICOM → reload with the normal loader → verify again.
 
+mod common;
+
 use rust_dicom_station::dicom_export;
 use rust_dicom_station::gen_test_data::{self, GenParams};
 use rust_dicom_station::geometry::Vec3;
@@ -175,5 +177,181 @@ fn simulate_and_export_roundtrip() {
 
     eprintln!("round-trip OK: {n} files, HU {hu_re:.1}, dose {d_re:.2} Gy at mapped target");
     let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Values finer than one unit: a proton CT in RSP
+// ---------------------------------------------------------------------------
+
+/// Every DICOM file of a folder, patched through `f`.
+fn patch_all(dir: &std::path::Path, f: impl Fn(&mut dicom_object::DefaultDicomObject)) {
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "dcm") {
+            let mut o = dicom_object::open_file(&p).expect("readable");
+            f(&mut o);
+            o.write_to_file(&p).expect("rewritten");
+        }
+    }
+}
+
+#[test]
+fn a_proton_ct_in_rsp_reads_back_exactly_and_in_its_own_unit() {
+    let vol = common::rsp_volume();
+    let dir = common::derived_series(&common::target_dir("test_data_rsp"), &vol, "RSP");
+
+    // What was written: the volume's own map and the source's unit.
+    let first = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "dcm"))
+        .unwrap();
+    let o = dicom_object::open_file(&first).unwrap();
+    let text = |t| o.element(t).unwrap().to_str().unwrap().trim().to_string();
+    use dicom_dictionary_std::tags;
+    assert_eq!(text(tags::RESCALE_SLOPE), "0.001");
+    assert_eq!(text(tags::RESCALE_INTERCEPT), "0");
+    assert_eq!(text(tags::RESCALE_TYPE), "RSP");
+
+    // Read back: the stored integers as they were, the map with them -
+    // not the RSP rounded to 0, 1 and 2.
+    let st = loader::load_directory(&dir, &Progress::default()).expect("loads");
+    let re = &st.volume;
+    assert_eq!(re.rescale, vol.rescale);
+    assert_eq!(re.dims, vol.dims);
+    assert_eq!(re.data, vol.data, "every stored value kept");
+    let v = re.value_at(4, 3, 2).unwrap();
+    assert!((v - f64::from(vol.index(4, 3, 2)) * 0.001).abs() < 1e-12);
+    let (lo, hi) = re.value_range();
+    assert!(lo >= 0.0 && hi > 2.4 && hi < 2.475, "{lo} .. {hi}");
+    let s = &st.series[st.active_series];
+    assert_eq!((s.unit(), s.hounsfield()), ("RSP", false));
+    assert_eq!(s.window_kind(), "CT RSP");
+    assert_eq!(st.default_window, (1.0, 2.0), "the file's own window");
+    assert_eq!(re.rescale.decimals(), 3);
+    assert!((re.rescale.min_width() - 0.01).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_hounsfield_ct_or_an_mr_at_slope_one_half_stays_in_whole_units() {
+    use dicom_core::{DataElement, PrimitiveValue, VR};
+    use dicom_dictionary_std::tags;
+    for (modality, rescale_type) in [("CT", Some("HU")), ("CT", None), ("MR", None)] {
+        let vol = common::rsp_volume();
+        let dir = common::derived_series(&common::target_dir("test_data_half"), &vol, "RSP");
+        patch_all(&dir, |o| {
+            o.put(DataElement::new(
+                tags::MODALITY,
+                VR::CS,
+                PrimitiveValue::from(modality),
+            ));
+            o.put(DataElement::new(
+                tags::RESCALE_SLOPE,
+                VR::DS,
+                PrimitiveValue::from("0.5"),
+            ));
+            o.put(DataElement::new(
+                tags::RESCALE_INTERCEPT,
+                VR::DS,
+                PrimitiveValue::from("-1024"),
+            ));
+            if let Some(t) = rescale_type {
+                o.put(DataElement::new(
+                    tags::RESCALE_TYPE,
+                    VR::LO,
+                    PrimitiveValue::from(t),
+                ));
+            } else {
+                o.remove_element(tags::RESCALE_TYPE);
+            }
+        });
+        let st = loader::load_directory(&dir, &Progress::default()).expect("loads");
+        let re = &st.volume;
+        assert!(
+            re.rescale.is_identity(),
+            "{modality} {rescale_type:?}: whole units, as every reader of HU expects"
+        );
+        for (got, raw) in re.data.iter().zip(&vol.data) {
+            assert_eq!(f64::from(*got), (f64::from(*raw) * 0.5 - 1024.0).round());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn an_unsigned_pet_past_32767_keeps_its_stored_values() {
+    use dicom_core::{DataElement, PrimitiveValue, VR};
+    use dicom_dictionary_std::tags;
+    let vol = common::rsp_volume();
+    let dir = common::derived_series(&common::target_dir("test_data_pet_u16"), &vol, "RSP");
+    let n = vol.dims[0] * vol.dims[1];
+    // Stored 30000 + 14 x the RSP integers: up to 64636, past i16.
+    let words = |k: usize| -> Vec<u16> {
+        vol.data[k * n..(k + 1) * n]
+            .iter()
+            .map(|&v| 30000 + 14 * v as u16)
+            .collect()
+    };
+    for e in std::fs::read_dir(&dir).unwrap().flatten() {
+        let p = e.path();
+        if !p.extension().is_some_and(|x| x == "dcm") {
+            continue;
+        }
+        let mut o = dicom_object::open_file(&p).unwrap();
+        let z: f64 = o
+            .element(tags::IMAGE_POSITION_PATIENT)
+            .unwrap()
+            .to_multi_float64()
+            .unwrap()[2];
+        let k = ((z - 10.0) / 2.5).round() as usize;
+        o.put(DataElement::new(
+            tags::MODALITY,
+            VR::CS,
+            PrimitiveValue::from("PT"),
+        ));
+        o.remove_element(tags::RESCALE_TYPE);
+        o.put(DataElement::new(
+            tags::RESCALE_SLOPE,
+            VR::DS,
+            PrimitiveValue::from("0.5"),
+        ));
+        o.put(DataElement::new(
+            tags::RESCALE_INTERCEPT,
+            VR::DS,
+            PrimitiveValue::from("0"),
+        ));
+        o.put(DataElement::new(
+            tags::PIXEL_REPRESENTATION,
+            VR::US,
+            PrimitiveValue::from(0u16),
+        ));
+        o.put(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(dicom_core::value::C::from_vec(words(k))),
+        ));
+        o.write_to_file(&p).unwrap();
+    }
+    let st = loader::load_directory(&dir, &Progress::default()).expect("loads");
+    let re = &st.volume;
+    assert_eq!(
+        re.rescale,
+        rust_dicom_station::volume::Rescale {
+            slope: 0.5,
+            intercept: 16384.0
+        },
+        "moved down by 32768 stored steps, the intercept up by as much"
+    );
+    for k in 0..vol.dims[2] {
+        for (i, w) in words(k).iter().enumerate() {
+            let got = re.rescale.value(f64::from(re.data[k * n + i]));
+            assert_eq!(got, f64::from(*w) * 0.5, "slice {k} voxel {i}");
+        }
+    }
+    let s = &st.series[st.active_series];
+    assert_eq!((s.unit(), s.window_kind().as_str()), ("", "PT"));
     let _ = std::fs::remove_dir_all(&dir);
 }

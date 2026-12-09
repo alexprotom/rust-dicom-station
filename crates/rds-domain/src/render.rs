@@ -16,7 +16,9 @@ use crate::volume::{ViewPlane, Volume};
 // ---------------------------------------------------------------------------
 
 /// Convert an i16 slice buffer to grayscale RGBA pixels with window/level.
-/// Parallelized over rows of `row_len` pixels.
+/// Parallelized over rows of `row_len` pixels. `center` / `width` are in
+/// the slice's stored units: a window in values goes through
+/// [`crate::volume::Rescale::window_to_raw`] first.
 pub fn slice_to_gray(
     slice: &[i16],
     center: f32,
@@ -788,6 +790,7 @@ mod tests {
         let col = Vec3::new(-s, c * 0.8, c * 0.6).normalized();
         let normal = row.cross(col).normalized();
         let vol = Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
             data: vec![0; dims[0] * dims[1] * dims[2]],
             dims,
             spacing: [1.2, 0.8, 3.0],
@@ -846,6 +849,7 @@ mod tests {
     fn prepared_rois_draw_exactly_what_the_direct_mapping_drew() {
         let dims = [40, 36, 18];
         let vol = Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
             data: vec![0; dims[0] * dims[1] * dims[2]],
             dims,
             spacing: [1.1, 0.9, 2.5],

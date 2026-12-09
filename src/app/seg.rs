@@ -179,7 +179,7 @@ impl ViewerApp {
         // The edge band, as the contour brush has it: the values it lets
         // the stroke cover, from the display window.
         let values = (self.brush_band != super::contour_edit::EdgeBand::None).then(|| {
-            let (wc, ww) = self.window_of(slot);
+            let (wc, ww) = self.window_raw_of(slot);
             self.brush_band.limits(wc, ww, self.brush_sensitivity)
         });
         let s = &mut self.slots[slot];

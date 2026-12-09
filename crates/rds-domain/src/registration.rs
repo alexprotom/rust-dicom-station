@@ -48,6 +48,7 @@ pub mod elastix;
 pub mod landmark;
 pub mod markers;
 pub mod metric2d;
+pub mod mutual;
 pub mod optim;
 pub(crate) mod parzen;
 pub mod planar;
@@ -2273,6 +2274,7 @@ mod tests {
 
     fn cube(dims: [usize; 3]) -> Volume {
         Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
             data: vec![0i16; dims[0] * dims[1] * dims[2]],
             dims,
             spacing: [2.0, 2.0, 2.0],

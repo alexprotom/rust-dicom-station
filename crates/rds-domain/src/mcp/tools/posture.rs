@@ -491,6 +491,8 @@ pub fn list_posture_templates(core: &mut Core, _a: NoArgs, _p: &Progress) -> Res
         .map(|f| match Template::read(f) {
             Ok(t) => json!({
                 "name": clean_text(&stem(f)),
+                "from": clean_text(&t.from),
+                "to": clean_text(&t.to),
                 "patients": t.samples.len(),
                 "bones": t.bones().len(),
                 "summary": clean_text(t.summary().first().map(String::as_str).unwrap_or("")),
@@ -520,6 +522,14 @@ pub struct TemplateArgs {
     /// line per patient) or `full` (also every bone of every patient).
     #[serde(default)]
     pub detail: Option<String>,
+    /// The cohort's first posture by name, its samples' first state
+    /// (`supine`); with `to`, a prediction is labelled `upright
+    /// (predicted)`. Omitted: the first template given keeps its own.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// The cohort's second posture by name (`upright`).
+    #[serde(default)]
+    pub to: Option<String>,
 }
 
 pub fn build_posture_template(core: &mut Core, a: TemplateArgs, _p: &Progress) -> Result<Value> {
@@ -528,6 +538,8 @@ pub fn build_posture_template(core: &mut Core, a: TemplateArgs, _p: &Progress) -
         bail!("samples: give the sample files, folders or templates of the cohort");
     }
     let mut files: Vec<PathBuf> = Vec::new();
+    // The postures a template given among the samples names.
+    let mut named: Option<(String, String)> = None;
     for given in &a.samples {
         let (path, _) = core.session.resolve_input(Path::new(given))?;
         if path.is_dir() {
@@ -541,6 +553,12 @@ pub fn build_posture_template(core: &mut Core, a: TemplateArgs, _p: &Progress) -
     let mut samples = Vec::new();
     let mut skipped = 0usize;
     for f in &files {
+        if named.is_none() && template::is_template(f) {
+            named = Template::read(f)
+                .ok()
+                .filter(|t| !t.from.is_empty() || !t.to.is_empty())
+                .map(|t| (t.from, t.to));
+        }
         match template::read_samples(f) {
             Ok(v) => samples.extend(v),
             Err(_) => skipped += 1,
@@ -571,7 +589,11 @@ pub fn build_posture_template(core: &mut Core, a: TemplateArgs, _p: &Progress) -
             twice.join(", ")
         ));
     }
-    let t = Template::new(samples);
+    let (from, to) = named.unwrap_or_default();
+    let t = Template::new(samples).with_postures(
+        a.from.as_deref().unwrap_or(&from),
+        a.to.as_deref().unwrap_or(&to),
+    );
     let mut out = template_report(&t, full);
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings.iter().map(|w| clean_text(w)).collect::<Vec<_>>());
@@ -660,6 +682,8 @@ fn template_report(t: &Template, full: bool) -> Value {
         .collect();
     json!({
         "patients": t.samples.len(),
+        "from": clean_text(&t.from),
+        "to": clean_text(&t.to),
         "labels": t.samples.iter().map(|s| clean_text(&s.label)).collect::<Vec<_>>(),
         "summary": t.summary().iter().map(|l| clean_text(l)).collect::<Vec<_>>(),
         "relations": {
@@ -744,6 +768,13 @@ pub struct PredictArgs {
     /// Folder under the session's output folder for `write`.
     #[serde(default)]
     pub folder: Option<String>,
+    /// A dataset of the same patient scanned in the predicted posture: the
+    /// prediction is checked against it (laid on the scan by the root
+    /// bone): per structure the Dice and centroid error beside no motion at
+    /// all, and the images' MAE, ME and SSIM the same way. For a patient
+    /// left out of the template, this is how close a predicted CT comes.
+    #[serde(default)]
+    pub truth: Option<String>,
 }
 
 pub fn predict_posture(core: &mut Core, a: PredictArgs, p: &Progress) -> Result<Value> {
@@ -773,8 +804,30 @@ pub fn predict_posture(core: &mut Core, a: PredictArgs, p: &Progress) -> Result<
         wp::predict(&state, &t, &req, a.organs.unwrap_or(true), p)?
     };
     let mut out = report(&outcome, full);
+    if let Some(truth) = &a.truth {
+        let (ds, tr) = (
+            core.session.dataset(&a.dataset)?,
+            core.session.dataset(truth)?,
+        );
+        let first = StateInput {
+            label: a.dataset.clone(),
+            study: &ds.study,
+            structure_set: None,
+            posture: None,
+        };
+        let real = StateInput {
+            label: truth.clone(),
+            study: &tr.study,
+            structure_set: None,
+            posture: None,
+        };
+        let c = wp::check_prediction(&outcome, &first, &real, &req, p)?;
+        out["check"] = check_json(&c, full);
+    }
     out["template"] = json!({
         "name": clean_text(&stem(&path)),
+        "from": clean_text(&t.from),
+        "to": clean_text(&t.to),
         "patients": t.samples.len(),
     });
     if a.write {
@@ -800,6 +853,65 @@ pub fn predict_posture(core: &mut Core, a: PredictArgs, p: &Progress) -> Result<
         out["files"] = json!(files);
     }
     Ok(out)
+}
+
+/// A prediction against its scan ([`wp::check_prediction`]): means over
+/// the bones and over the other structures neither scan cuts, the images,
+/// and with `full` every structure.
+fn check_json(c: &wp::PredictionCheck, full: bool) -> Value {
+    let rows: Vec<Value> = c
+        .tables
+        .structures
+        .iter()
+        .zip(&c.still)
+        .filter_map(|(r, still)| {
+            let (a, b) = (r.check?, (*still)?);
+            Some(json!({
+                "structure": clean_text(&r.name),
+                "bone": r.used,
+                "cut": r.is_cut(),
+                "dice": round3(a.dice),
+                "dice_no_motion": round3(b.dice),
+                "centroid_mm": round2(a.centroid_mm),
+                "centroid_no_motion_mm": round2(b.centroid_mm),
+            }))
+        })
+        .collect();
+    let group = |g: &wp::CheckMeans| {
+        let some = |v: f64| (g.structures > 0).then(|| round3(v));
+        json!({
+            "structures": g.structures,
+            "dice": some(g.dice),
+            "dice_no_motion": some(g.dice_still),
+            "centroid_mm": some(g.centroid_mm),
+            "centroid_no_motion_mm": some(g.centroid_still_mm),
+        })
+    };
+    let groups = c.groups();
+    let image = |e: &Option<crate::sct::eval::EvalResult>| {
+        e.as_ref().map(|e| {
+            json!({
+                "mae_hu": round2(e.overall.mae),
+                "me_hu": round2(e.overall.me),
+                "rmse_hu": round2(e.overall.rmse),
+                "ssim": round3(e.ssim),
+                "voxels": e.overall.voxels,
+                "by_class_mae_hu": e.classes.iter().map(|k| json!({"class": k.name, "mae_hu": round2(k.m.mae)})).collect::<Vec<_>>(),
+            })
+        })
+    };
+    let mut v = json!({
+        "laid_by": clean_text(&c.root),
+        "root_fit_rms_mm": c.root_fit_mm.map(round2),
+        "bones": group(&groups[0]),
+        "other_structures_not_cut": group(&groups[1]),
+        "image": image(&c.image),
+        "image_no_motion": image(&c.image_still),
+    });
+    if full {
+        v["structures"] = json!(rows);
+    }
+    v
 }
 
 /// A template by name (in the templates folder, the file's stem, case

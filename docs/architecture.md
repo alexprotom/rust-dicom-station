@@ -710,7 +710,9 @@ src/
   dicom_export.rs   DICOM writer: the object builders (CT slice, RTSTRUCT with
                     its image reference chain, SEG, RTDOSE, RTPLAN, Deformable
                     and rigid Spatial Registration, RT Image with its
-                    geometry) and the patching file copier                     DICOM
+                    geometry), derived series as CT or as the modality of
+                    another series (an MR keeps its acquisition), and the
+                    patching file copier                                        DICOM
   export.rs         what one export run is: the workspace / patient / study /
                     series selection tree (planar images and planar
                     structure sets among a study's objects), every editable
@@ -777,6 +779,9 @@ src/
     shape.rs          registration by structures: signed distance maps,
                       surface points, the symmetric Gauss-Newton rigid fit,
                       the per-structure B-spline refinement on the maps
+    mutual.rs         rigid by normalised mutual information (two
+                      modalities: an MR onto a CT), the smaller body
+                      sampled, overlap-weighted, 125 starts, Powell
     optim.rs          Powell with Brent line searches, Nelder-Mead, L-BFGS:
                       bounded, deterministic
     parzen.rs         the cubic B-spline Parzen window (shared by the 3D and
@@ -948,7 +953,8 @@ crates/            the workspace's library crates; lib.rs re-exports their
   rds-core/src/
     progress.rs     the one progress handle + ProgressSink, Quiet, Stderr         Core
     volume.rs       3D volume, patient-space geometry, slice extraction,
-                    trilinear sampling, canonical [S, A, R] axes                 Core
+                    trilinear sampling, canonical [S, A, R] axes, the value
+                    map of a volume kept in its file's finer steps (Rescale)    Core
     geometry.rs     minimal 3D vector math (Vec3, f64, patient mm)               Core
   rds-engines/src/  the inference engines and their shared plumbing, a crate of
                     their own so burn's wgpu backend (cargo feature `gpu`) is
@@ -1419,6 +1425,20 @@ which every program that runs models calls once with the loaded settings.
   in-plane axes the other way round, as SAM 2 does).
 * Segmentation masks use the identical index order, so mask ↔ volume
   operations are index-parallel.
+* Values: `data` is `i16` in whole units (HU, the scanner's numbers) and
+  `Volume::rescale` the identity - every engine, threshold and table reads
+  `data` as the value. The exception is a series that is not Hounsfield
+  (Rescale Type other than `HU` on a CT, a PET; not an MR) with a Rescale
+  Slope below 1: the loader keeps the file's stored integers and its map
+  (`value = raw * slope + intercept`), because whole units would destroy
+  it - a proton CT in RSP at slope 0.001 would be the values 0, 1 and 2.
+  Whatever shows or writes a value goes through the map: the grey
+  (`Rescale::window_to_raw`), the readout (`Volume::value_at`, in the
+  series' `unit()`, to `Rescale::decimals`), the window floor
+  (`min_width`), the presets (`SeriesInfo::window_kind`: `CT RSP` never
+  shares a window or the HU presets with `CT`), the tools that window
+  `data` (`window_raw_of`), the writer of derived series (the map and the
+  source's Rescale Type). A volume resampled from one carries its map.
 * Display: sagittal / coronal view rows run superior → inferior
   (`y = (nz−1) − k`); every producer of view-space pixels honours the same
   flip (asserted by tests).

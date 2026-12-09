@@ -838,6 +838,7 @@ mod tree_tests {
             series_number: None,
             temporal_id: None,
             suv_bw: None,
+            rescale_type: String::new(),
             frame_of_reference_uid: String::new(),
             series_datetime: String::new(),
             files: vec![std::path::PathBuf::from(format!("{uid}.dcm"))],
@@ -907,6 +908,7 @@ mod tree_tests {
             series: vec![series("se1", "P1", "st1"), series("se2", "P1", "st2")],
             active_series: 0,
             volume: Arc::new(Volume {
+                rescale: crate::volume::Rescale::IDENTITY,
                 data: vec![0],
                 dims: [1, 1, 1],
                 spacing: [1.0, 1.0, 1.0],

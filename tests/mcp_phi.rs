@@ -59,9 +59,16 @@ fn fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
     (dir, folder, out)
 }
 
+/// The test's own posture templates folder, never the station's: beside the
+/// output folder, not in it, so the output folder holds only what the tools
+/// wrote (a test that takes its first entry must not land on an empty
+/// `templates`, which on Linux comes first in some runs).
+fn templates_dir(out: &Path) -> PathBuf {
+    out.with_file_name("templates")
+}
+
 fn config(root: &Path, out: &Path, policy: PhiPolicy) -> Config {
-    // Posture templates of the test's own, never the station's.
-    let templates = out.join("templates");
+    let templates = templates_dir(out);
     std::fs::create_dir_all(&templates).unwrap();
     Config {
         roots: vec![root.to_path_buf()],
@@ -236,7 +243,7 @@ fn exercise(policy: PhiPolicy, tag: &str) {
         .expect("the template is written");
     std::fs::copy(
         &file,
-        out.join("templates").join("cohort.rdsposture-template"),
+        templates_dir(&out).join("cohort.rdsposture-template"),
     )
     .unwrap();
     let listed = call(c, l, "list_posture_templates", json!({})).unwrap();

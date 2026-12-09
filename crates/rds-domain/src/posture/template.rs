@@ -759,6 +759,11 @@ pub struct Template {
     pub version: u32,
     /// The station's version that wrote it.
     pub written_by: String,
+    /// The cohort's two postures by name, its samples' first state and
+    /// second (`supine`, `upright`): what a prediction starts from and
+    /// what it makes. Empty when the maker gave none.
+    pub from: String,
+    pub to: String,
     pub samples: Vec<Sample>,
 }
 
@@ -768,8 +773,40 @@ impl Template {
             kind: KIND.into(),
             version: VERSION,
             written_by: env!("CARGO_PKG_VERSION").into(),
+            from: String::new(),
+            to: String::new(),
             samples,
         }
+    }
+
+    /// The template with its two postures named.
+    pub fn with_postures(mut self, from: &str, to: &str) -> Template {
+        self.from = from.trim().to_string();
+        self.to = to.trim().to_string();
+        self
+    }
+
+    /// `supine to upright`, when both postures are named.
+    pub fn direction(&self) -> Option<String> {
+        (!self.from.is_empty() && !self.to.is_empty())
+            .then(|| format!("{} to {}", self.from, self.to))
+    }
+
+    /// The template without the patients labelled `label` (case aside):
+    /// one patient predicted by the others, as [`leave_one_out`] does, but
+    /// through the whole pipeline. `None` when no sample has the label.
+    pub fn without(&self, label: &str) -> Option<Template> {
+        let l = key(label);
+        let kept: Vec<Sample> = self
+            .samples
+            .iter()
+            .filter(|s| key(&s.label) != l)
+            .cloned()
+            .collect();
+        (kept.len() < self.samples.len()).then(|| Template {
+            samples: kept,
+            ..self.clone()
+        })
     }
 
     pub fn read(path: &Path) -> Result<Template> {
@@ -845,7 +882,10 @@ impl Template {
             .collect();
         let organs = self.organs(None);
         let mut out = vec![format!(
-            "{} patient(s); {} joint(s) seen on {MIN_EDGE_SAMPLES} or more, {} organ offset(s)",
+            "{}{} patient(s); {} joint(s) seen on {MIN_EDGE_SAMPLES} or more, {} organ offset(s)",
+            self.direction()
+                .map(|d| format!("{d}: "))
+                .unwrap_or_default(),
             self.samples.len(),
             used.len(),
             organs.values().filter(|o| o.n >= MIN_ORGAN_SAMPLES).count()
@@ -1254,6 +1294,32 @@ mod tests {
         let loo = leave_one_out(&t);
         let a = &loo[0].organs[0];
         assert!(a.template_mm < 2.5 && a.bones_mm > 9.9, "{a:?}");
+    }
+
+    #[test]
+    fn a_template_names_its_postures_and_leaves_a_patient_out() {
+        let t = Template::new(vec![
+            chain("p0", 10.0, 5.0, 0.0),
+            chain("p1", 12.0, 6.0, 0.0),
+            chain("P2", 14.0, 7.0, 0.0),
+        ])
+        .with_postures(" supine ", "upright");
+        assert_eq!(t.direction().as_deref(), Some("supine to upright"));
+        assert!(t.summary()[0].starts_with("supine to upright: 3 patient(s)"));
+        let dir = std::env::temp_dir().join("rds-template-postures");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join(format!("t.{EXTENSION}"));
+        t.write(&f).unwrap();
+        let back = Template::read(&f).unwrap();
+        assert_eq!(
+            (back.from.as_str(), back.to.as_str()),
+            ("supine", "upright")
+        );
+        let two = back.without("p2").expect("p2 is there, case aside");
+        assert_eq!(two.samples.len(), 2);
+        assert_eq!(two.to, "upright");
+        assert!(back.without("p9").is_none());
+        assert!(Template::new(Vec::new()).direction().is_none());
     }
 
     #[test]

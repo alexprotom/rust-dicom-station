@@ -216,6 +216,7 @@ fn phantom(dims: [usize; 3]) -> rust_dicom_station::volume::Volume {
         }
     }
     rust_dicom_station::volume::Volume {
+        rescale: rust_dicom_station::volume::Rescale::IDENTITY,
         data,
         dims,
         spacing: [1.0, 1.0, 2.0],

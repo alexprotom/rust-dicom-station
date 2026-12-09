@@ -594,6 +594,7 @@ mod tests {
             }
         }
         Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
             data,
             dims,
             spacing: [2.0, 2.2, 3.0],

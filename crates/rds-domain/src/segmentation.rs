@@ -1714,6 +1714,7 @@ mod slice_tool_tests {
             .map(|n| if n % dims[0] < 6 { 700 } else { 40 })
             .collect();
         let vol = Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
             data,
             dims,
             spacing: [1.0, 1.0, 1.0],

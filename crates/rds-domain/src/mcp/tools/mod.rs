@@ -270,8 +270,10 @@ registry! {
          moved before the bones carry them, the rest blended into an invertible path - a \
          posture model of two states whose second is a prediction, not a scan. Returns the \
          tables of build_posture_model (nothing checked against a scan); write and export_t \
-         write the model and the predicted image and structures. The scan's bones must be \
-         contoured under the cohort's names. A cohort's average, not this patient's posture."),
+         write the model and the predicted image and structures; truth (the same patient \
+         scanned in that posture) checks the prediction against it: Dice, centroid error and \
+         the images' MAE beside no motion at all. The scan's bones must be contoured under \
+         the cohort's names. A cohort's average, not this patient's posture."),
 
     // ---- output -------------------------------------------------------
     "export" => (output::ExportArgs, output::export, true,

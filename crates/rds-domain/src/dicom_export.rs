@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use dicom_core::value::{PrimitiveValue, Value, C};
 use dicom_core::{DataElement, Length, Tag, VR};
 use dicom_dictionary_std::tags;
@@ -25,7 +25,7 @@ use crate::loader::LoadedStudy;
 use crate::progress::Progress;
 
 pub use crate::sop::{
-    SOP_CT, SOP_DEFORMABLE_REG, SOP_DETACHED_STUDY, SOP_RTDOSE, SOP_RTIMAGE, SOP_RTIONPLAN,
+    SOP_CT, SOP_DEFORMABLE_REG, SOP_DETACHED_STUDY, SOP_MR, SOP_RTDOSE, SOP_RTIMAGE, SOP_RTIONPLAN,
     SOP_RTPLAN, SOP_RTSTRUCT, SOP_SPATIAL_REG,
 };
 const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
@@ -743,7 +743,7 @@ pub(crate) fn build_image_slice(
     put_us(&mut o, tags::BITS_ALLOCATED, 16);
     put_us(&mut o, tags::BITS_STORED, 16);
     put_us(&mut o, tags::HIGH_BIT, 15);
-    put_us(&mut o, tags::PIXEL_REPRESENTATION, 1); // signed (HU stored raw)
+    put_us(&mut o, tags::PIXEL_REPRESENTATION, 1); // signed: the stored i16 as they are
     put_us(&mut o, tags::SAMPLES_PER_PIXEL, 1);
     put_str(
         &mut o,
@@ -751,9 +751,19 @@ pub(crate) fn build_image_slice(
         VR::CS,
         "MONOCHROME2",
     );
-    put_ds(&mut o, tags::RESCALE_INTERCEPT, &[0.0]);
-    put_ds(&mut o, tags::RESCALE_SLOPE, &[1.0]);
-    put_str(&mut o, tags::RESCALE_TYPE, VR::LO, "HU");
+    // The volume's own map: slope 1 / intercept 0 for whole units (HU), the
+    // file's finer steps where the loader kept them (a proton CT's RSP),
+    // so what is written reads back exactly. Such a volume's unit is not
+    // known here: `US` (unspecified) until the caller names it
+    // ([`unit_of_written`]).
+    put_ds_exact(&mut o, tags::RESCALE_INTERCEPT, &[vol.rescale.intercept]);
+    put_ds_exact(&mut o, tags::RESCALE_SLOPE, &[vol.rescale.slope]);
+    let unit = if vol.rescale.is_identity() {
+        "HU"
+    } else {
+        "US"
+    };
+    put_str(&mut o, tags::RESCALE_TYPE, VR::LO, unit);
     put_ds(&mut o, tags::WINDOW_CENTER, &[window.0 as f64]);
     put_ds(&mut o, tags::WINDOW_WIDTH, &[window.1 as f64]);
 
@@ -768,6 +778,18 @@ pub(crate) fn build_image_slice(
         PrimitiveValue::U16(C::from_vec(words)),
     ));
     o
+}
+
+/// The Rescale Type to write over [`build_image_slice`]'s for a volume made
+/// from (or rendered of) `source`: the source's own where the volume is in
+/// its stored units (not whole units) and the source names one (`RSP`).
+/// `None`: keep what the builder wrote.
+pub(crate) fn unit_of_written(
+    vol: &crate::volume::Volume,
+    source: &crate::loader::SeriesInfo,
+) -> Option<String> {
+    let t = source.rescale_type.trim();
+    (!vol.rescale.is_identity() && !t.is_empty()).then(|| t.to_string())
 }
 
 /// An RT Dose object. `plan_ref` is the SOP Instance UID of the plan as it is
@@ -1778,8 +1800,75 @@ pub fn write_derived_image_series(
     d: &DerivedImage,
     progress: &Progress,
 ) -> Result<DerivedSeries> {
+    write_derived_image_series_as(vol, source, None, dir, d, progress)
+}
+
+/// The attributes of an MR acquisition that still describe an image made
+/// from it by moving its voxels (MR Image module, PS3.3 C.8.3.1): what the
+/// sequence was, its timing and the field.
+const MR_ACQUISITION: [(Tag, VR); 16] = [
+    (tags::SCANNING_SEQUENCE, VR::CS),
+    (tags::SEQUENCE_VARIANT, VR::CS),
+    (tags::SCAN_OPTIONS, VR::CS),
+    (tags::MR_ACQUISITION_TYPE, VR::CS),
+    (tags::SEQUENCE_NAME, VR::SH),
+    (tags::REPETITION_TIME, VR::DS),
+    (tags::ECHO_TIME, VR::DS),
+    (tags::ECHO_TRAIN_LENGTH, VR::IS),
+    (tags::INVERSION_TIME, VR::DS),
+    (tags::FLIP_ANGLE, VR::DS),
+    (tags::NUMBER_OF_AVERAGES, VR::DS),
+    (tags::IMAGING_FREQUENCY, VR::DS),
+    (tags::IMAGED_NUCLEUS, VR::SH),
+    (tags::MAGNETIC_FIELD_STRENGTH, VR::DS),
+    (tags::RECEIVE_COIL_NAME, VR::SH),
+    (tags::PROTOCOL_NAME, VR::LO),
+];
+
+/// The MR Image module's type 1 and 2 attributes, written empty where the
+/// source says nothing.
+const MR_REQUIRED: [(Tag, VR); 6] = [
+    (tags::SCANNING_SEQUENCE, VR::CS),
+    (tags::SEQUENCE_VARIANT, VR::CS),
+    (tags::SCAN_OPTIONS, VR::CS),
+    (tags::MR_ACQUISITION_TYPE, VR::CS),
+    (tags::ECHO_TIME, VR::DS),
+    (tags::ECHO_TRAIN_LENGTH, VR::IS),
+];
+
+/// [`write_derived_image_series`] with the modality of another series:
+/// `vol` written into `source`'s patient, study and Frame of Reference (or
+/// `vol`'s own, when it has one) as an image of `acquisition`'s modality
+/// (CT or MR) with that acquisition's attributes (an MR's sequence, timing
+/// and field): an MR moved into a CT's frame stays an MR. `None` writes a
+/// CT, as [`write_derived_image_series`] does.
+pub fn write_derived_image_series_as(
+    vol: &crate::volume::Volume,
+    source: &crate::loader::SeriesInfo,
+    acquisition: Option<&crate::loader::SeriesInfo>,
+    dir: &Path,
+    d: &DerivedImage,
+    progress: &Progress,
+) -> Result<DerivedSeries> {
     use crate::progress::ProgressSink;
     use rayon::prelude::*;
+    let acq_header = acquisition
+        .and_then(|a| a.files.first())
+        .and_then(|f| crate::dicomfile::open_header(f).ok())
+        .map(|o| o.into_inner());
+    let modality = match acquisition {
+        None => "CT".to_string(),
+        Some(a) => acq_header
+            .as_ref()
+            .and_then(|h| crate::loader::str_of(h, tags::MODALITY))
+            .unwrap_or_else(|| a.modality.clone()),
+    };
+    let modality = modality.trim().to_string();
+    let sop_class = match modality.as_str() {
+        "CT" => SOP_CT,
+        "MR" => SOP_MR,
+        m => bail!("a derived {m} series is not written here: CT and MR only"),
+    };
     std::fs::create_dir_all(dir).with_context(|| format!("create directory {}", dir.display()))?;
     progress.set("Writing the series");
     let (params, header) = derived_params(source, d.made_by);
@@ -1810,6 +1899,34 @@ pub fn write_derived_image_series(
             .map(|v| (tag, vr, v))
     })
     .collect();
+    // An MR keeps its own acquisition, read from its header.
+    let copied: Vec<(Tag, VR, String)> = if sop_class == SOP_MR {
+        let from_acq = |tag: Tag| {
+            acq_header
+                .as_ref()
+                .and_then(|h| crate::loader::str_of(h, tag))
+        };
+        let mut all: Vec<(Tag, VR, String)> = copied
+            .into_iter()
+            .filter(|(t, _, _)| *t != tags::BODY_PART_EXAMINED)
+            .collect();
+        all.extend(
+            MR_ACQUISITION
+                .iter()
+                .filter_map(|&(tag, vr)| from_acq(tag).map(|v| (tag, vr, v))),
+        );
+        for (tag, vr) in MR_REQUIRED {
+            if !all.iter().any(|(t, _, _)| *t == tag) {
+                all.push((tag, vr, String::new()));
+            }
+        }
+        if let Some(b) = from_acq(tags::BODY_PART_EXAMINED) {
+            all.push((tags::BODY_PART_EXAMINED, VR::CS, b));
+        }
+        all
+    } else {
+        copied
+    };
     let ctx = Ctx {
         study_uid,
         for_uid,
@@ -1821,7 +1938,7 @@ pub fn write_derived_image_series(
     let sources = source_slices(vol, &source.files);
     let nz = vol.dims[2];
     let files: Vec<std::path::PathBuf> = (0..nz)
-        .map(|k| dir.join(format!("CT_{:04}.dcm", k + 1)))
+        .map(|k| dir.join(format!("{modality}_{:04}.dcm", k + 1)))
         .collect();
     let done = std::sync::atomic::AtomicUsize::new(0);
     (0..nz).into_par_iter().try_for_each(|k| -> Result<()> {
@@ -1829,13 +1946,21 @@ pub fn write_derived_image_series(
             vol,
             k,
             &ctx,
-            "CT",
+            &modality,
             &new_uid(),
             &series_uid,
             d.series_number,
             Some(d.description),
             d.window,
         );
+        if sop_class == SOP_MR {
+            // The scanner's units, not Hounsfield's.
+            put_str(&mut o, tags::SOP_CLASS_UID, VR::UI, SOP_MR);
+            put_str(&mut o, tags::RESCALE_TYPE, VR::LO, "US");
+        }
+        if let Some(unit) = unit_of_written(vol, source) {
+            put_str(&mut o, tags::RESCALE_TYPE, VR::LO, unit);
+        }
         put_strs(
             &mut o,
             tags::IMAGE_TYPE,
@@ -1869,7 +1994,7 @@ pub fn write_derived_image_series(
             );
             put_seq(&mut o, tags::SOURCE_IMAGE_SEQUENCE, vec![item]);
         }
-        write_object(o, SOP_CT, &files[k])?;
+        write_object(o, sop_class, &files[k])?;
         let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         progress.report(
             n as f32 / nz as f32,

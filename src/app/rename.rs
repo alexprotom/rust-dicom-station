@@ -418,6 +418,7 @@ mod rename_tests {
             series_number: None,
             temporal_id: None,
             suv_bw: None,
+            rescale_type: String::new(),
             frame_of_reference_uid: String::new(),
             series_datetime: String::new(),
             files: Vec::new(),
@@ -428,6 +429,7 @@ mod rename_tests {
 
     fn study() -> LoadedStudy {
         let vol = Arc::new(Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
             data: vec![0],
             dims: [1, 1, 1],
             spacing: [1.0; 3],

@@ -10,6 +10,7 @@ use rust_dicom_station::volume::{ViewPlane, Volume};
 /// and meshing math must honor per-axis spacing.
 fn test_volume(dims: [usize; 3], fill: i16) -> Volume {
     Volume {
+        rescale: rust_dicom_station::volume::Rescale::IDENTITY,
         data: vec![fill; dims[0] * dims[1] * dims[2]],
         dims,
         spacing: [1.0, 1.0, 2.0],

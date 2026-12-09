@@ -250,6 +250,7 @@ mod tests {
             }
         }
         Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
             data,
             dims: g.dims,
             spacing: g.spacing,

@@ -221,16 +221,51 @@ structure is kept as scanned, and the provenance says which.
 ### Carrying another image
 
 Another image taken in the first state's position - an MR, a PET, a
-contrast series - is put on the first state's grid
-(`workflow::posture::carry_image`: in the scanner's frame, by a rigid
-registration by mutual information, or through a transform the station
-holds) and given to the renderer in place of the first state's own image,
-so *A moving forward* carries it along the path: a supine MR with a supine
-and an upright CT gives an upright MR. Only the geometry is carried; what
-the other position does to the grey values is not modelled. In this
-version the CLI does it (`--carry`, frames and GIF); the window and the MCP
-tool are to follow, with a derived-series writer of the image's own
-modality.
+contrast series - is laid onto the first state
+(`workflow::posture::carry_alignment`: in the scanner's frame, by a rigid
+registration by normalised mutual information, or through a transform the
+station holds) and carried along the path: a supine MR with a supine and an
+upright CT gives an upright MR.
+
+- **The alignment.** An MR and a CT share no grey scale, so mean squares
+  (the elastix engine's metric) has nothing to minimise; the station's own
+  rigid registration by mutual information (`registration::mutual`,
+  [registration.md](registration.md)) samples the image whose body is the
+  smaller (the MR of the pelvis, inside the CT of the abdomen and pelvis),
+  weighs the measure by the overlap, and starts from a grid of 125 shifts
+  (two scanners' coordinates of one patient are centimetres apart), down
+  to the analysis spacing.
+- **On screen and in films** the image is put on the first state's grid
+  (`carry_image`) and given to the renderer in place of the first state's
+  own, so *A moving forward* carries it.
+- **As DICOM** (`carry_to_state`, `export_carried`; `posture_cli
+  --carry-export`) it is carried to a state and laid in that state's own
+  patient coordinates on **its own grid**, turned with the anchor - a
+  sagittal MR at 0.47 mm stays a sagittal stack at 0.47 mm, its
+  orientation that of the pelvis in the upright scanner - each voxel one
+  interpolation of the original (into the anchor frame, back along the
+  path, into the image), and written as an image of **its own modality**
+  (an MR stays an MR, with its sequence, timing and field:
+  `dicom_export::write_derived_image_series_as`) into that state's study
+  and frame of reference, so it lies on that state's scan. `--carry-into`
+  names another series of the same geometry (the scan a pseudonymised
+  copy was made from) whose patient, study and frame it is written into.
+
+Only the geometry is carried; what the other position does to the grey
+values (a coil's shading, a filling's signal) is not modelled, and the soft
+tissue moves only as the model moves it: with the bones, and with the
+residual where it survives (see *What it cannot represent*).
+
+On P01-081 (a supine T2 sagittal MR of the pelvis, Philips Ingenia, 32
+slices of 640 x 640 at 0.47 mm, 4.4 mm apart; its own frame of reference;
+the patient's supine planning CT and upright CT in the `U2S_ModelTest`
+cohort), 2026-11-19: the alignment found a shift of 66 mm in AP and a turn
+of 3 degrees in 12 s (the MR's body all inside the CT); the model (anchor
+the sacrum, the femurs 7 to 9 degrees, the lumbar spine 6 to 10) carried it
+to the upright CT, where the upright CT's bone edges fall on the MR's own
+- L4, L5, the sacrum and coccyx, the pubic symphysis - while the skin does
+not: the abdominal wall hangs forward and the seat flattens the perineum
+when the patient sits, which the bones do not carry.
 
 ### How far to trust it
 
@@ -335,6 +370,43 @@ fitted bones carry them), and leave the thyroid where no motion at all
 would (9.6 mm). On the same cohort the per-patient models no longer fold
 on ten of the twelve thoracic pairs but on three, each at a few lattice
 nodes beside a clavicle or a shoulder blade on the first ribs.
+
+**Both ways.** A template is one direction: its samples' first state is
+what a prediction starts from. The cohort's pairs fitted the other way
+round (the upright scan first) make the upright-to-supine template, whose
+leave-one-out is the same within a few tenths of a millimetre (thoracic
+2.9 / 1.4 / 7.1 mm against 4.1 / 2.0 / 10.2 for no motion, the shoulders
+17.8 against 27.1). A template names its two postures (`from`, `to`:
+`posture_cli --make-template --from supine --to upright`, the MCP tool's
+`from` / `to`), and the predicted state is then called `upright
+(predicted)`; its exported image says *Posture prediction* in its series
+description and the template and the caveat in its derivation.
+
+**A predicted CT against the real one** (`workflow::posture::check_prediction`,
+`posture_cli --template T A B --leave-out ID`, the MCP tool's `truth`):
+each patient of the cohort predicted from a template without it, and its
+real second scan laid on the prediction by the root bone - the bones' and
+the other structures' Dice and centroid error, and the image's MAE (inside
+either body, where both scans see; `sct::eval`), each beside no motion at
+all. Mean over the 14 patients a template can predict (PM01-081's pelvis
+is in no other patient), 2026-11-19:
+
+| | supine to upright | upright to supine |
+|---|---|---|
+| bones: Dice / centroid | 0.60 / 6.0 mm (still 0.56 / 6.9) | 0.59 / 6.1 mm (still 0.56 / 6.7) |
+| other structures: Dice / centroid | 0.38 / 14.2 mm (still 0.39 / 14.4) | 0.42 / 12.7 mm (still 0.39 / 14.0) |
+| image MAE, all / soft tissue | 349 / 257 HU (still 394 / 263) | 331 / 212 HU (still 388 / 266) |
+| SSIM | 0.48 (still 0.44) | 0.50 (still 0.44) |
+| nearer the scan than no motion | 12 of 14 | 12 of 14 |
+
+So a predicted CT puts the skeleton where the other posture has it better
+than the scan unmoved does, and the image comes nearer the real one, but it
+is far from it: the soft tissue (organs, the abdominal wall, the lungs'
+filling) moves only with the bones and the few organs with offsets, the
+outline is the first scan's, and the two scans' fields of view differ (the
+MAE's air class, 500 to 800 HU, is mostly the outline and the lungs).
+Enough for geometry - where a target sits relative to the spine, a beam's
+path length to within its error - not for a dose computed on it.
 
 ## The tables
 
@@ -608,12 +680,13 @@ and `--arrow-scale`; the scene's camera is a fresh pane's).
 | `posture/file.rs` | the `.rdsposture` file |
 | `posture/film.rs` | *Save GIF*: the run's times, the layout, the palette, the outlines, the wash and the field over the planes, the 3D scene drawn as the pane draws it, written as an animated GIF |
 | `posture/template.rs` | posture templates: samples, joints and their centres, the relations' medians and spreads, organ offsets, the bones' motions walked out from a root, leave one out, the `.rdsposture-template` file |
-| `crates/rds-domain/src/workflow/posture.rs` | `build` (and its sample), `reopen`, `predict` (one scan and a template), `export_frame`, `export_registration`, preset joints, `lacking` and `model_for_missing` |
+| `crates/rds-domain/src/workflow/posture.rs` | `build` (and its sample), `reopen`, `predict` (one scan and a template), `check_prediction` (a prediction against the real scan), `carry_alignment` / `carry_image` / `carry_to_state` / `export_carried` (another image of the first position), `export_frame`, `export_registration`, preset joints, `lacking` and `model_for_missing` |
+| `crates/rds-domain/src/registration/mutual.rs` | rigid by normalised mutual information: an MR laid onto a CT |
 | `crates/rds-domain/src/gen_test_data.rs` | `articulated_pair` / `generate_articulated`: the articulated phantom |
 | `src/app/posture_win.rs`, `posture_table.rs` | the window, its workspace, playback and *Save GIF*; the table and chart |
 | `crates/rds-domain/src/mcp/tools/posture.rs` | `build_posture_model` (with `sample`), `build_posture_template`, `list_posture_templates`, `predict_posture` |
 | `crates/rds-domain/src/workflow/graph/nodes/posture.rs` | the *Posture model* step |
-| `examples/posture_cli.rs` | headless: folders (or `--phantom`, or `--simulate` on one CT) in, tables, the verdict, model file, REG, key frames and the image at a time out; `--anchor auto` by default, `--whole-scan`, `--residual-grid` / `--residual-reg` / `--residual-metric`, `--carry DIR` with `--carry-align rigid\|scanner` (another image of the first position carried), `--wepl GANTRY[,COUCH]`, `--no-smooth`, `--bench-slices N` (live steps timed on the CPU and the GPU, and how far apart they are), `--gif FILE` (the film; `--gif-view` all, axial, sagittal, coronal or 3d, `--gif-width`, `--gif-frames`, `--fps`, `--bounce`, `--wash`, `--gif-field` arrows or grid, `--arrow-spacing`, `--arrow-scale`); `--folds` (where the end folds, by the two bodies nearest); a cohort: `--out` on a pair writes `sample.json` (`--label`), `--make-template OUT SAMPLE...`, `--loo TEMPLATE`, `--template FILE` with one state (`--no-organs`) |
+| `examples/posture_cli.rs` | headless: folders (or `--phantom`, or `--simulate` on one CT) in, tables, the verdict, model file, REG, key frames and the image at a time out; `--anchor auto` by default, `--whole-scan`, `--residual-grid` / `--residual-reg` / `--residual-metric`, `--carry DIR` with `--carry-align rigid\|scanner` (another image of the first position carried), `--wepl GANTRY[,COUCH]`, `--no-smooth`, `--bench-slices N` (live steps timed on the CPU and the GPU, and how far apart they are), `--gif FILE` (the film; `--gif-view` all, axial, sagittal, coronal or 3d, `--gif-width`, `--gif-frames`, `--fps`, `--bounce`, `--wash`, `--gif-field` arrows or grid, `--arrow-spacing`, `--arrow-scale`); `--folds` (where the end folds, by the two bodies nearest); a cohort: `--out` on a pair writes `sample.json` (`--label`), `--make-template OUT SAMPLE...`, `--loo TEMPLATE`, `--template FILE` with one state (`--no-organs`) or two (the prediction checked against the second; `--leave-out ID`), `--from` / `--to` with `--make-template`, `--carry-export DIR` and `--carry-into SPEC` (the carried image at the last state as DICOM of its own modality) |
 
 ## Verification
 
@@ -676,12 +749,25 @@ and `--arrow-scale`; the scene's camera is a fresh pane's).
   a joint reads the same whatever bone anchored the model; the median
   patient is predicted exactly and one misfit 60 degrees off does not move
   the median; an organ's offset is kept before the bones and a bladder
-  gives none; four phantoms hinged 30, 40, 40 and 50 degrees (their bones
+  gives none; a template names its postures and leaves a patient out by
+  label; four phantoms hinged 30, 40, 40 and 50 degrees (their bones
   24 mm apart, so the direct relation, turning about the middle of the
   centroids on the hinge, carries it) leave a template that reads back with
   the median 40 degrees, a leave-one-out within 1.5 mm, and one scan alone
   given a second state whose bones turn 40 degrees, its image the first
-  moved, its verdict *predicted*, nothing folded.
+  moved, its verdict *predicted*, nothing folded; checked against that
+  phantom's own second scan, the turned bone's Dice is above 0.8 and 0.2
+  above no motion's, its centroid within 3 mm, the image's MAE under 0.6
+  of no motion's.
+- **Carrying another image** (`tests/posture.rs`): the phantom's first
+  state relabelled as an MR series is carried to the second state on its
+  own grid, its lower bone bone on more than 0.8 of the second scan's
+  contour (laid by the anchor alone, under 0.6), and written as an MR
+  (SOP class, sequence, echo time, rescale type) of the second scan's study
+  and frame of reference that reads back as one. Rigid by mutual
+  information (unit test in `registration/mutual.rs`): a 25 mm shift and a
+  4 degree turn between a CT and an "MR" whose grey values are remapped out
+  of order, found to within 2.5 mm.
 - **The step and the tool**: `tests/workflow_steps.rs`, `tests/mcp_tools.rs`
   (the summary and the full answer, the verdict, the image at `export_t`),
   `tests/mcp_phi.rs` (the tool returns tables and handles only).
@@ -729,6 +815,16 @@ The plan left these open; the window starts from:
    (see *A window, not a module*).
 
 ## Not built
+
+- a residual that survives a large soft-tissue change: on P01-081 the
+  B-spline between the supine and the upright CT takes the mean squared
+  difference from 62 000 to under 10 000, but its velocity field's
+  logarithm misses it by 8 to 15 mm and folds, and the whole residual is
+  then scaled to an eighth or a sixteenth so it does not - the bladder
+  filling (167 cm3 more), the bowel's gas and the abdominal wall stay
+  where the bones put them. A residual fitted as a velocity directly
+  (log-domain demons, or a B-spline on the velocity), held back locally
+  where it would fold rather than everywhere, is the next step;
 
 - a statistical model over many states (see *Smooth chains* for why): a
   template keeps medians per joint and per organ, not a model of the
