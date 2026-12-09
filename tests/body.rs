@@ -130,6 +130,7 @@ fn phantom() -> Phantom {
 
 fn volume(data: Vec<i16>) -> Volume {
     Volume {
+        rescale: rust_dicom_station::volume::Rescale::IDENTITY,
         data,
         dims: [NX, NY, NZ],
         spacing: SP,

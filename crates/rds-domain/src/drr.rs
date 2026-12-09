@@ -1006,6 +1006,7 @@ mod tests {
         }
         let half = (n as f64 - 1.0) * 0.5 * spacing;
         Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
             data,
             dims: [n, n, n],
             spacing: [spacing; 3],

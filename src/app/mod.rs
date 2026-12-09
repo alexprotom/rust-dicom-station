@@ -1650,20 +1650,45 @@ impl ViewerApp {
         self.sync_views_to_cursor(slot, None);
     }
 
-    /// The modality of the series a workspace shows; empty when none.
+    /// The modality of the series a workspace shows, with its unit when
+    /// that is not Hounsfield (`CT RSP`: [`loader::SeriesInfo::window_kind`]);
+    /// empty when none. Workspaces of one kind share a window.
     pub(super) fn shown_modality(&self, slot: usize) -> String {
         self.slots
             .get(slot)
             .and_then(|s| s.study.as_ref())
             .and_then(|st| st.series.get(st.active_series))
-            .map(|s| s.modality.trim().to_uppercase())
+            .map(|s| s.window_kind())
             .unwrap_or_default()
+    }
+
+    /// The narrowest window of a workspace's volume, in its values: 1 for
+    /// whole units, ten stored steps for a volume that kept finer ones
+    /// (`volume::Rescale::min_width`).
+    pub(super) fn min_window_width(&self, slot: usize) -> f32 {
+        self.slots
+            .get(slot)
+            .and_then(|s| s.study.as_ref())
+            .map_or(1.0, |st| st.volume.rescale.min_width())
     }
 
     /// The window (centre, width) a workspace is drawn with.
     pub(super) fn window_of(&self, slot: usize) -> (f32, f32) {
         let s = slot.min(MAX_WORKSPACES - 1);
         (self.window_center[s], self.window_width[s])
+    }
+
+    /// [`Self::window_of`] in the stored units of the workspace's volume:
+    /// what a tool that windows `data` directly needs (the edge band of the
+    /// brushes, the live wire, MedSAM2's viewport window). The same numbers
+    /// for a volume in whole units; different where the volume kept a
+    /// file's finer steps (a proton CT in RSP, see `volume::Rescale`).
+    pub(super) fn window_raw_of(&self, slot: usize) -> (f32, f32) {
+        let w = self.window_of(slot);
+        match self.slots.get(slot).and_then(|s| s.study.as_ref()) {
+            Some(st) => st.volume.rescale.window_to_raw(w),
+            None => w,
+        }
     }
 
     /// Set a workspace's window, and that of every other workspace showing
@@ -1675,15 +1700,23 @@ impl ViewerApp {
         for s in 0..MAX_WORKSPACES {
             if s == slot || (!m.is_empty() && self.shown_modality(s) == m) {
                 self.window_center[s] = centre;
-                self.window_width[s] = width.max(1.0);
+                self.window_width[s] = width.max(self.min_window_width(s));
             }
         }
     }
 
-    /// The window a workspace takes when a series of `modality` comes up in
-    /// it: another workspace's showing that modality, so a comparison stays
-    /// comparable, otherwise `default` (the series' own).
-    pub(super) fn adopt_window(&mut self, slot: usize, modality: &str, default: (f32, f32)) {
+    /// The window a workspace takes when a series of `modality` (its
+    /// [`loader::SeriesInfo::window_kind`]) comes up in it: another
+    /// workspace's showing that kind, so a comparison stays comparable,
+    /// otherwise `default` (the series' own); never narrower than `floor`,
+    /// the new volume's `Rescale::min_width`.
+    pub(super) fn adopt_window(
+        &mut self,
+        slot: usize,
+        modality: &str,
+        default: (f32, f32),
+        floor: f32,
+    ) {
         let slot = slot.min(MAX_WORKSPACES - 1);
         let m = modality.trim().to_uppercase();
         let other = (0..MAX_WORKSPACES)
@@ -1693,10 +1726,11 @@ impl ViewerApp {
             None => default,
         };
         self.window_center[slot] = c;
-        self.window_width[slot] = w.max(1.0);
+        self.window_width[slot] = w.max(floor);
     }
 
-    /// Whether a workspace's series takes the Hounsfield presets.
+    /// Whether a workspace's series takes the Hounsfield presets: a CT in
+    /// HU, not one whose Rescale Type says otherwise (`CT RSP`).
     fn shows_ct(&self, slot: usize) -> bool {
         let m = self.shown_modality(slot);
         m == "CT" || m.is_empty()
@@ -1755,7 +1789,11 @@ impl ViewerApp {
                     .iter()
                     .map(|(_, lo, hi)| (*lo, *hi))
                     .collect();
-                let v = loader::percentile_windows(&vol.data, &pairs);
+                // Worked out on the stored values, given in values.
+                let v: Vec<(f32, f32)> = loader::percentile_windows(&vol.data, &pairs)
+                    .into_iter()
+                    .map(|w| vol.rescale.window_from_raw(w))
+                    .collect();
                 self.wl_relative = Some((Arc::downgrade(&vol), v.clone()));
                 v
             }

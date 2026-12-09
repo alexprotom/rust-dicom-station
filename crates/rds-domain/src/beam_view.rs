@@ -297,6 +297,7 @@ mod tests {
         // 200 x 200 x 100 voxels of 2 mm, centred on the origin.
         let dims = [200, 200, 100];
         Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
             data: vec![0i16; dims[0] * dims[1] * dims[2]],
             dims,
             spacing: [2.0; 3],

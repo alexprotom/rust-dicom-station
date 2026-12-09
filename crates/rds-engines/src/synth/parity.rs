@@ -118,6 +118,7 @@ fn case() -> Case {
     let origin = f64s("origin");
     let data = i16s("scan");
     let volume = Volume {
+        rescale: crate::volume::Rescale::IDENTITY,
         min_value: *data.iter().min().unwrap(),
         max_value: *data.iter().max().unwrap(),
         data,

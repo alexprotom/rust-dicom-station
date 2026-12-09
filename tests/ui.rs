@@ -1977,3 +1977,42 @@ fn the_posture_window_predicts_the_second_state_from_a_template() {
     );
     assert_all_named(&ui, "the posture window with a predicted state");
 }
+
+/// A proton CT in relative stopping power (Rescale Slope 0.001, Rescale
+/// Type RSP) comes up in its own unit: the readout in RSP to the stored
+/// step, the window fields fine enough for a window two units wide, the
+/// presets read off its values rather than the Hounsfield ones.
+#[test]
+fn a_proton_ct_is_shown_in_rsp_not_rounded_to_whole_hu() {
+    let _turn = turn();
+    let dir = common::target_dir("ui-test-rsp");
+    common::derived_series(&dir, &common::rsp_volume(), "RSP");
+    let mut ui = Ui::open(Opts {
+        datasets: [Some(dir), None],
+        ..Opts::default()
+    });
+    assert!(ui.settle(SETTLE), "the proton CT did not finish loading");
+    let readout = ui
+        .find_all(&Target::containing(" RSP").role("label"))
+        .into_iter()
+        .map(|h| h.text)
+        .find(|t| t.trim_end().ends_with(" RSP"))
+        .unwrap_or_else(|| panic!("no RSP readout:\n{}", ui.tree_text()));
+    let number = readout.trim().trim_end_matches(" RSP");
+    assert_eq!(
+        number.split('.').nth(1).map(str::len),
+        Some(3),
+        "three decimals, the stored step: {readout:?}"
+    );
+    assert!(
+        !ui.has(&Target::containing(" HU").role("label")),
+        "an RSP image read out in HU:\n{}",
+        ui.tree_text()
+    );
+    assert!(ui.has(&Target::containing("W 2.0").role("spinbutton")));
+    assert!(
+        ui.has(&Target::containing("CT RSP presets")),
+        "the Hounsfield presets offered on RSP:\n{}",
+        ui.tree_text()
+    );
+}

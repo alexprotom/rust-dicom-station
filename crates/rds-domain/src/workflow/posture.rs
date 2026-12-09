@@ -1338,8 +1338,30 @@ pub fn reopen(
     })
 }
 
-/// The label of a predicted state.
+/// The label of a predicted state, when the template names no posture.
 pub const PREDICTED: &str = "predicted";
+
+/// The label of the state a template predicts: `upright (predicted)`, or
+/// [`PREDICTED`] for a template that names no posture.
+pub fn predicted_label(tmpl: &Template) -> String {
+    if tmpl.to.is_empty() {
+        PREDICTED.to_string()
+    } else {
+        format!("{} ({PREDICTED})", tmpl.to)
+    }
+}
+
+/// Whether the model's last state is a prediction ([`predict`]), not a
+/// scan.
+pub fn is_predicted(model: &PostureModel) -> bool {
+    model
+        .states
+        .last()
+        .is_some_and(|s| s.label == PREDICTED || s.label.ends_with(&format!("({PREDICTED})")))
+}
+
+/// The caveat a predicted export carries in its derivation.
+pub const PREDICTION_CAVEAT: &str = "predicted by a posture template from how a cohort moved, not a scan of this patient in that position: for looking at and measuring along, not for planning";
 
 /// The second state of one scan predicted from a posture template
 /// ([`crate::posture::template`]): a model of two states whose second is
@@ -1383,9 +1405,13 @@ pub fn predict(
     let si = structure_set(state)
         .context("a prediction needs the scan's structure set, with its bones contoured")?;
     let ss = &st.structure_sets[si];
+    let label = predicted_label(tmpl);
     let mut provenance = vec![format!(
-        "predicted from a posture template of {} patient(s): not fitted to a second scan",
-        tmpl.samples.len()
+        "predicted from a posture template of {} patient(s){}: not fitted to a second scan",
+        tmpl.samples.len(),
+        tmpl.direction()
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default()
     )];
     let mut warnings = Vec::new();
     let images = state_images(std::slice::from_ref(state), req.patient_only);
@@ -1594,7 +1620,7 @@ pub fn predict(
         residual = (!u.is_zero()).then_some(u);
     }
     for n in &notes {
-        provenance.push(format!("A to {PREDICTED}: {n}"));
+        provenance.push(format!("A to {label}: {n}"));
     }
     let seg = posture::Segment {
         mode: Mode::Diffeomorphic,
@@ -1625,7 +1651,7 @@ pub fn predict(
         }
     }
     let info1 = StateInfo {
-        label: PREDICTED.into(),
+        label: label.clone(),
         series: format!("predicted from {} patients", tmpl.samples.len()),
         position: seen
             .into_iter()
@@ -1725,14 +1751,223 @@ pub fn predict(
     })
 }
 
+/// A prediction set against the scan it stands for: a patient whose second
+/// scan exists (one left out of the template), predicted from the first
+/// and compared with the second. See [`check_prediction`].
+pub struct PredictionCheck {
+    /// The predicted path's tables with the real second scan as its last
+    /// state, laid onto the first by the root bone alone: their `check`
+    /// columns (Dice, HD95, surface distance, centroid of each first
+    /// contour carried to the end, against the second scan's own) are the
+    /// prediction's.
+    pub tables: Tables,
+    /// Per structure, in the tables' order: the same for no motion at all
+    /// (the first scan's contour laid on the second by the root alone).
+    pub still: Vec<Option<measure::Agreement>>,
+    /// The predicted image against the real one inside the patient (either
+    /// scan's body, where both scans see), on the analysis grid.
+    pub image: Option<crate::sct::eval::EvalResult>,
+    /// The same for the first image unmoved.
+    pub image_still: Option<crate::sct::eval::EvalResult>,
+    /// The bone both are laid by, and how well its two contours fit, mm.
+    pub root: String,
+    pub root_fit_mm: Option<f64>,
+}
+
+/// Means over a group of structures of a [`PredictionCheck`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CheckMeans {
+    pub structures: usize,
+    pub dice: f64,
+    pub dice_still: f64,
+    pub centroid_mm: f64,
+    pub centroid_still_mm: f64,
+}
+
+impl PredictionCheck {
+    /// Means over the bones (the bodies) and over the other structures,
+    /// `[bones, others]`, leaving out what either scan cuts and the
+    /// patient's outline.
+    pub fn groups(&self) -> [CheckMeans; 2] {
+        let outline = |n: &str| {
+            let n = n.to_lowercase();
+            n == "body" || n.contains("external") || n.contains("skin") || n.contains("outline")
+        };
+        let mut out = [CheckMeans::default(); 2];
+        for (r, still) in self.tables.structures.iter().zip(&self.still) {
+            let (Some(a), Some(b)) = (r.check, still) else {
+                continue;
+            };
+            if r.is_cut() || outline(&r.name) {
+                continue;
+            }
+            let g = &mut out[usize::from(!r.used)];
+            g.structures += 1;
+            g.dice += a.dice;
+            g.dice_still += b.dice;
+            g.centroid_mm += a.centroid_mm;
+            g.centroid_still_mm += b.centroid_mm;
+        }
+        for g in &mut out {
+            let n = g.structures.max(1) as f64;
+            g.dice /= n;
+            g.dice_still /= n;
+            g.centroid_mm /= n;
+            g.centroid_still_mm /= n;
+        }
+        out
+    }
+}
+
+/// Lay the real second scan `truth` onto the prediction `pred` made from
+/// `first` (the same study as given to [`predict`], with the same
+/// `req`): its root bone fitted rigidly, as a model anchored on it would
+/// be, then the tables of the predicted path measured against it and the
+/// images compared (MAE, ME, RMSE by HU class, PSNR, SSIM:
+/// [`crate::sct::eval`]), each beside no motion at all. The answer to "how
+/// close is a predicted CT to the one that was scanned".
+pub fn check_prediction(
+    pred: &PostureOutcome,
+    first: &StateInput,
+    truth: &StateInput,
+    req: &PostureRequest,
+    p: &Progress,
+) -> Result<PredictionCheck> {
+    let root = match &pred.model.anchor {
+        Anchor::Structure(n) => n.clone(),
+        a => bail!("the prediction has no root bone to lay the scan by ({a:?})"),
+    };
+    let states = [
+        StateInput {
+            label: first.label.clone(),
+            study: first.study,
+            structure_set: first.structure_set,
+            posture: first.posture,
+        },
+        StateInput {
+            label: truth.label.clone(),
+            study: truth.study,
+            structure_set: truth.structure_set,
+            posture: truth.posture,
+        },
+    ];
+    validate(&states)?;
+    let req2 = PostureRequest {
+        anchor: Anchor::Structure(root.clone()),
+        ..req.clone()
+    };
+    p.set_phase(0.0, 0.6);
+    let prep = prepare(&states, &req2, None, p)
+        .with_context(|| format!("laying the scan on the root bone {root}"))?;
+    p.set_phase(0.0, 1.0);
+    if !prep.agrid.matches(&pred.model.analysis) {
+        bail!("the check's analysis grid is not the prediction's: give both one analysis spacing");
+    }
+    let mut model = pred.model.clone();
+    model.to_state[1] = prep.to_state[1];
+    let fitted = model.body_names();
+    let used: Vec<bool> = (0..prep.common.len())
+        .map(|i| Some(i) == prep.anchor_idx || fitted.iter().any(|b| key(b) == prep.common[i]))
+        .collect();
+    let structures = structure_inputs(
+        &prep.display,
+        &prep.colors,
+        &prep.masks,
+        &prep.own_cm3,
+        &used,
+        &prep.external,
+    );
+    let joints = if req.joints.is_empty() {
+        preset_joints(&fitted)
+    } else {
+        req.joints.clone()
+    };
+    p.set_phase(0.6, 0.3);
+    let tables = measure::tables(
+        &model,
+        &measure::Inputs {
+            grid: &prep.agrid,
+            volumes: &prep.vols,
+            coverage: &prep.coverage,
+            structures: &structures,
+            joints: &joints,
+            anchor_rms_mm: &prep.anchor_rms,
+            samples_per_segment: req.samples_per_segment,
+            beam: req.wepl.as_ref().map(|w| w.beam(&model.states[0].position)),
+        },
+        p,
+    );
+    p.set_phase(0.0, 1.0);
+    let still = prep
+        .masks
+        .iter()
+        .map(|m| measure::agreement(&m[0], &m[1], &prep.agrid))
+        .collect();
+
+    // ---- the images, inside the patient, where both scans see ----
+    p.report(0.92, "Comparing the images");
+    let agrid = &prep.agrid;
+    let predicted = apply::resample(&pred.images[1], agrid, |x| x);
+    let (unmoved, real) = (&prep.vols[0], &prep.vols[1]);
+    let n = agrid.dims.iter().product::<usize>();
+    let covered = |m: &BoxedMask| {
+        let mut v = vec![false; n];
+        m.for_each_set(|i, j, k| v[(k * agrid.dims[1] + j) * agrid.dims[0] + i] = true);
+        v
+    };
+    let (c0, c1) = (covered(&prep.coverage[0]), covered(&prep.coverage[1]));
+    const TISSUE_HU: i16 = -400;
+    let mask: Vec<u8> = (0..n)
+        .map(|i| {
+            let body = real.data[i] > TISSUE_HU
+                || predicted.data[i] > TISSUE_HU
+                || unmoved.data[i] > TISSUE_HU;
+            u8::from(c0[i] && c1[i] && body)
+        })
+        .collect();
+    let reference: Vec<f32> = (0..n)
+        .map(|i| if c1[i] { real.data[i] as f32 } else { f32::NAN })
+        .collect();
+    let opts = crate::sct::eval::EvalOptions::default();
+    let none = std::path::Path::new("");
+    let image = crate::sct::eval::evaluate(
+        &predicted,
+        &reference,
+        Some(&mask),
+        &opts,
+        none,
+        &Progress::default(),
+    )
+    .ok();
+    let image_still = crate::sct::eval::evaluate(
+        unmoved,
+        &reference,
+        Some(&mask),
+        &opts,
+        none,
+        &Progress::default(),
+    )
+    .ok();
+    p.report(1.0, "Prediction checked");
+    Ok(PredictionCheck {
+        tables,
+        still,
+        image,
+        image_still,
+        root,
+        root_fit_mm: prep.anchor_rms.get(1).copied().flatten(),
+    })
+}
+
 /// How another image of the first state's position is laid onto the first
 /// state, for [`carry_image`].
 #[derive(Clone)]
 pub enum CarryAlign {
     /// The two share a frame of reference (a scanner's two series).
     Scanner,
-    /// A rigid registration by mutual information, on images coarsened to
-    /// the analysis spacing: an MR and a CT of one position.
+    /// A rigid registration by normalised mutual information
+    /// ([`crate::registration::mutual`]), down to the analysis spacing: an
+    /// MR and a CT of one position.
     Rigid,
     /// A transform the station holds: the first state's patient coordinates
     /// to the image's (a registration with the first state fixed).
@@ -1756,14 +1991,27 @@ pub fn carry_image(
     analysis_mm: f64,
     p: &Progress,
 ) -> Result<(Volume, String)> {
+    let (t, line) = carry_alignment(first, other, align, analysis_mm, p)?;
+    p.set("Resampling the image to carry onto the first state");
+    let mut v = apply::resample(other, &first.grid(), |x| t.map(x));
+    v.frame_of_reference_uid = first.frame_of_reference_uid.clone();
+    Ok((v, line))
+}
+
+/// How [`carry_image`] lays the other image onto the first state: the
+/// transform from the first state's patient coordinates to the image's,
+/// and a line saying how it was found.
+pub fn carry_alignment(
+    first: &Volume,
+    other: &Volume,
+    align: &CarryAlign,
+    analysis_mm: f64,
+    p: &Progress,
+) -> Result<(Arc<Transform3>, String)> {
     if other.is_empty() {
         bail!("the image to carry has no voxels");
     }
-    let grid = first.grid();
-    let (map, line): (
-        Box<dyn Fn(crate::geometry::Vec3) -> crate::geometry::Vec3 + Sync>,
-        String,
-    ) = match align {
+    Ok(match align {
         CarryAlign::Scanner => {
             if !first.frame_of_reference_uid.is_empty()
                 && !other.frame_of_reference_uid.is_empty()
@@ -1774,35 +2022,128 @@ pub fn carry_image(
                          state: register it (rigid) instead"
                 );
             }
-            (Box::new(|x| x), "laid in the scanner's frame".into())
-        }
-        CarryAlign::Given(t) => {
-            let t = t.clone();
             (
-                Box::new(move |x| t.map(x)),
-                "laid by the given registration".into(),
+                Arc::new(Transform3::rigid_only(
+                    crate::registration::RigidTransform::identity(crate::geometry::Vec3::ZERO),
+                )),
+                "laid in the scanner's frame".into(),
             )
         }
+        CarryAlign::Given(t) => (t.clone(), "laid by the given registration".into()),
         CarryAlign::Rigid => {
             p.set("Registering the image to carry onto the first state");
-            let a = apply::resample(first, &coarsen(&grid, analysis_mm), |x| x);
-            let b = apply::resample(other, &coarsen(&other.grid(), analysis_mm), |x| x);
-            let params = RegParams {
-                method: RegMethod::ElastixRigid,
-                metric: crate::registration::Metric::MutualInformation,
-                ..RegParams::default()
+            // Two modalities: mutual information, at the analysis spacing
+            // at the finest.
+            let params = crate::registration::mutual::MiParams {
+                levels_mm: vec![8.0, 4.0, analysis_mm.max(2.0)],
+                ..Default::default()
             };
-            let r = registration::register(&a, &b, &params, &Progress::default())
+            let r = crate::registration::mutual::register_rigid_mi(first, other, &params, p)
                 .context("the rigid registration of the image to carry")?;
-            let line = format!("laid by a rigid registration: {}", r.metric_line());
-            let t = r.transform.clone();
-            (Box::new(move |x| t.map(x)), line)
+            let line = format!("laid by mutual information: {}", r.line());
+            (Arc::new(r.transform), line)
         }
+    })
+}
+
+/// Another image of the first state's position carried along the model to
+/// state `k` and laid in that state's own patient coordinates, Frame of
+/// Reference `for_uid`: an MR of the supine patient, say, made into an MR
+/// of the upright one that lies on the upright CT. `to_other` takes the
+/// first state's patient coordinates to the image's ([`carry_alignment`]).
+///
+/// The image keeps its own grid - orientation, spacing, size - moved
+/// rigidly with the anchor, which is where it was at the first state in
+/// the anchor frame and goes into state `k` by `to_state[k]`: a sagittal
+/// MR at 0.5 mm stays a sagittal stack at 0.5 mm, turned with the pelvis
+/// as the upright scanner sees it. Each voxel `y` is one interpolation of
+/// the image: `y` into the anchor frame (`to_state[k]^-1`), back along the
+/// path to the first state (the frame's `to_first`), into the image
+/// (`to_other`). What leaves the box of the image's grid as the anatomy
+/// moves (a femur swinging out) is cut; only the geometry is carried, not
+/// what the other position does to the signal.
+pub fn carry_to_state(
+    model: &PostureModel,
+    other: &Volume,
+    to_other: &Transform3,
+    k: usize,
+    for_uid: &str,
+) -> Result<Volume> {
+    if k >= model.states.len() {
+        bail!(
+            "the model has {} states: no state {}",
+            model.states.len(),
+            k + 1
+        );
+    }
+    if other.is_empty() {
+        bail!("the image to carry has no voxels");
+    }
+    let frame = model.frame(k as f64);
+    let into = model.to_state[k];
+    let from = into.inverse();
+    // The image's grid, laid on the first state and then into state k.
+    let place = |q: crate::geometry::Vec3| into.map(to_other.unmap(q));
+    let g = other.grid();
+    let origin = place(g.origin);
+    let axis = |d: crate::geometry::Vec3| (place(g.origin + d * 100.0) - origin).normalized();
+    let grid = Grid {
+        origin,
+        row_dir: axis(g.row_dir),
+        col_dir: axis(g.col_dir),
+        normal: axis(g.normal),
+        frame_of_reference_uid: for_uid.to_string(),
+        ..g
     };
-    p.set("Resampling the image to carry onto the first state");
-    let mut v = apply::resample(other, &grid, map);
-    v.frame_of_reference_uid = first.frame_of_reference_uid.clone();
-    Ok((v, line))
+    let back = &frame.to_first;
+    let mut v = apply::resample(other, &grid, |y| to_other.map(back.map(from.map(y))));
+    v.frame_of_reference_uid = for_uid.to_string();
+    Ok(v)
+}
+
+/// A carried image ([`carry_to_state`]) as a derived series of `target`'s
+/// study - its patient, study and Frame of Reference, so it lies on that
+/// state's scan - with the modality and acquisition of `acquisition`'s
+/// displayed series (an MR stays an MR), into `dir/image`.
+pub fn export_carried(
+    vol: &Volume,
+    target: &LoadedStudy,
+    acquisition: &LoadedStudy,
+    description: &str,
+    derivation: &str,
+    dir: &std::path::Path,
+    p: &Progress,
+) -> Result<FrameExport> {
+    use crate::dicom_export::{self, DerivedImage};
+    let source = target
+        .series
+        .get(target.active_series)
+        .context("the state carried to has no image series")?;
+    let acq = acquisition
+        .series
+        .get(acquisition.active_series)
+        .context("the carried image has no series")?;
+    let series_uid = dicom_export::new_uid();
+    let written = dicom_export::write_derived_image_series_as(
+        vol,
+        source,
+        Some(acq),
+        &dir.join("image"),
+        &DerivedImage {
+            series_uid: &series_uid,
+            description,
+            derivation,
+            series_number: 901,
+            window: acquisition.default_window,
+            made_by: "Posture model",
+        },
+        p,
+    )?;
+    Ok(FrameExport {
+        series_uid: written.series_uid,
+        image_files: written.files,
+        structure_files: Vec::new(),
+    })
 }
 
 /// The caveat every interpolated export carries, in its series description
@@ -1845,19 +2186,32 @@ pub fn export_frame(
         Some(v) => format!("t = {t:.2} ({v:.1})"),
         None => format!("t = {t:.2}"),
     };
-    let description = format!("Posture model {when} [{}]", show.label());
-    let derivation = format!(
-        "{} {} of the way along the {} path from {}; {CAVEAT}",
-        show.label(),
-        when,
-        model.mode().label().to_lowercase(),
-        model
-            .states
-            .iter()
-            .map(|s| s.label.as_str())
-            .collect::<Vec<_>>()
-            .join(" to ")
-    );
+    let path = model
+        .states
+        .iter()
+        .map(|s| s.label.as_str())
+        .collect::<Vec<_>>()
+        .join(" to ");
+    let (description, derivation) = if is_predicted(model) {
+        (
+            format!("Posture prediction {when} [{}]", show.label()),
+            format!(
+                "{} {when} of the way from {path}; {}; {PREDICTION_CAVEAT}",
+                show.label(),
+                model.provenance.first().map(String::as_str).unwrap_or("")
+            ),
+        )
+    } else {
+        (
+            format!("Posture model {when} [{}]", show.label()),
+            format!(
+                "{} {} of the way along the {} path from {path}; {CAVEAT}",
+                show.label(),
+                when,
+                model.mode().label().to_lowercase(),
+            ),
+        )
+    };
     let images_dir = dir.join("image");
     let written = dicom_export::write_derived_image_series(
         &vol,

@@ -316,6 +316,7 @@ mod tests {
 
     fn volume(dims: [usize; 3], data: Vec<i16>) -> Volume {
         Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
             data,
             dims,
             spacing: [1.0, 1.0, 1.0],

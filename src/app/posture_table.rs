@@ -168,10 +168,13 @@ impl ViewerApp {
                                 Some(a) => format!("{:.2} / {:.1}", a.dice, a.hd95_mm),
                                 None => "-".into(),
                             });
+                            // A mean over a structure's voxels has a real
+                            // first decimal even though each voxel is whole
+                            // HU; the written table gives it too.
                             ui.label(format!(
                                 "{} / {}",
-                                fo(s.mean_hu.first().copied().flatten(), 0),
-                                fo(s.mean_hu.last().copied().flatten(), 0)
+                                fo(s.mean_hu.first().copied().flatten(), 1),
+                                fo(s.mean_hu.last().copied().flatten(), 1)
                             ));
                             ui.label(match s.check {
                                 Some(a) => format!("{:.2} / {:.1}", a.dice, a.hd95_mm),

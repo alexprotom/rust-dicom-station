@@ -376,9 +376,10 @@ impl ViewerApp {
         let modality = study
             .series
             .get(study.active_series)
-            .map(|s| s.modality.clone())
+            .map(|s| s.window_kind())
             .unwrap_or_default();
-        self.adopt_window(slot, &modality, study.default_window);
+        let floor = study.volume.rescale.min_width();
+        self.adopt_window(slot, &modality, study.default_window, floor);
         self.series_window[slot] = study.default_window;
         if !study.doses.is_empty() && self.dose_mode == DoseMode::Off {
             self.dose_mode = DoseMode::Both;
@@ -476,10 +477,10 @@ impl ViewerApp {
             .study
             .as_ref()
             .and_then(|st| st.series.get(idx))
-            .map(|s| s.modality.clone())
+            .map(|s| s.window_kind())
             .unwrap_or_default();
         if modality != self.shown_modality(slot) {
-            self.adopt_window(slot, &modality, window);
+            self.adopt_window(slot, &modality, window, vol.rescale.min_width());
         }
         self.series_window[slot] = window;
         let s = &mut self.slots[slot];

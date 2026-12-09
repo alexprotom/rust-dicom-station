@@ -1077,6 +1077,7 @@ pub fn articulated_pair(params: &ArticulatedParams) -> [crate::loader::LoadedStu
             }
         };
         let volume = Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
             data: labels.iter().map(|&m| hu(m)).collect(),
             dims,
             spacing: [sp; 3],
@@ -1128,6 +1129,7 @@ pub fn articulated_pair(params: &ArticulatedParams) -> [crate::loader::LoadedStu
                 series_number: Some(b as i64 + 1),
                 temporal_id: None,
                 suv_bw: None,
+                rescale_type: String::new(),
                 frame_of_reference_uid: for_uid.clone(),
                 series_datetime: String::new(),
                 files: Vec::new(),

@@ -934,6 +934,7 @@ impl Canvas<'_> {
 /// the planes (which read only where the pixels are).
 fn geometry(grid: &Grid) -> Volume {
     Volume {
+        rescale: crate::volume::Rescale::IDENTITY,
         data: Vec::new(),
         dims: grid.dims,
         spacing: grid.spacing,

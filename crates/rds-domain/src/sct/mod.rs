@@ -198,6 +198,7 @@ pub fn on_grid(like: &Volume, data: Vec<i16>) -> Volume {
         .iter()
         .fold((i16::MAX, i16::MIN), |(a, b), &v| (a.min(v), b.max(v)));
     Volume {
+        rescale: crate::volume::Rescale::IDENTITY,
         min_value: if data.is_empty() { 0 } else { lo },
         max_value: if data.is_empty() { 0 } else { hi },
         data,

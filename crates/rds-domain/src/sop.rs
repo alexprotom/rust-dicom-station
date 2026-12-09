@@ -9,6 +9,8 @@
 
 /// CT Image Storage.
 pub const SOP_CT: &str = "1.2.840.10008.5.1.4.1.1.2";
+/// MR Image Storage (one slice a file, as the derived series are written).
+pub const SOP_MR: &str = "1.2.840.10008.5.1.4.1.1.4";
 /// Digital X-Ray Image Storage, for presentation.
 pub const SOP_DX_PRESENTATION: &str = "1.2.840.10008.5.1.4.1.1.1.1";
 /// Digital X-Ray Image Storage, for processing.

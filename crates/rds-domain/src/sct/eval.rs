@@ -454,6 +454,7 @@ fn like(like: &Volume, data: Vec<i16>) -> Volume {
         .iter()
         .fold((i16::MAX, i16::MIN), |(a, b), &v| (a.min(v), b.max(v)));
     Volume {
+        rescale: crate::volume::Rescale::IDENTITY,
         min_value: lo,
         max_value: hi,
         data,
@@ -704,6 +705,7 @@ mod tests {
             }
         }
         Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
             min_value: *data.iter().min().unwrap(),
             max_value: *data.iter().max().unwrap(),
             data,

@@ -34,6 +34,7 @@ fn volume_of(n: usize, spacing: f64, f: impl Fn(Vec3) -> i16) -> Volume {
         }
     }
     Volume {
+        rescale: rust_dicom_station::volume::Rescale::IDENTITY,
         data,
         dims: [n, n, n],
         spacing: [spacing; 3],

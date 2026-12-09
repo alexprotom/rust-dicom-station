@@ -56,7 +56,13 @@
 //!   of the first state's own: the key frames and the GIF show it (with
 //!   `--show forward`, the default), in its own window;
 //!   `--carry-align rigid|scanner` (default `rigid`: mutual information)
-//!   lays it onto the first state. Not written as DICOM here;
+//!   lays it onto the first state. `--carry-export DIR` writes it at the
+//!   last state as DICOM of its own modality (an MR stays an MR) into the
+//!   last state's study and frame, on its own grid turned with the anchor
+//!   (`workflow::posture::carry_to_state`), with PNGs of its central
+//!   planes; `--carry-into SPEC` names another series of the same
+//!   geometry as the last state's (the scan the cohort copy was made from)
+//!   whose patient, study and frame it is written into instead;
 //! * `--wepl GANTRY[,COUCH]` - the WEPL to each structure's centroid along
 //!   a beam at these IEC 61217 angles (degrees, in the first state's
 //!   patient position): first, last and its change;
@@ -76,7 +82,9 @@
 //!   (a pseudonymised name; nothing is read from the files);
 //! * `--make-template OUT FILE...` - the samples (or templates) given as
 //!   the positional arguments into one template, its summary and its
-//!   leave-one-out printed; nothing is built;
+//!   leave-one-out printed; nothing is built; `--from NAME --to NAME` name
+//!   its two postures (`supine`, `upright`: the predicted state is called
+//!   `upright (predicted)`);
 //! * `--loo TEMPLATE` - the summary and the leave-one-out of a template:
 //!   each patient's bones predicted from the others' joints against its own
 //!   fitted motions, and its organs with the others' offsets;
@@ -84,7 +92,13 @@
 //!   template instead of fitted to a scan (`workflow::posture::predict`);
 //!   `--no-organs` leaves the organs' offsets out. The tables, `--gif`,
 //!   `--frames` and `--export 1` (the predicted image as DICOM) work as for
-//!   a pair.
+//!   a pair. `--leave-out LABEL` drops that patient's sample first;
+//! * `--template FILE` with two states - the second predicted from the
+//!   first and checked against the real second scan, laid on the first by
+//!   the root bone (`workflow::posture::check_prediction`): per structure
+//!   the Dice and centroid error of the prediction beside no motion at all,
+//!   and the image (MAE, ME, RMSE by HU class, SSIM) the same way; `--out`
+//!   adds `check.csv`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -180,8 +194,13 @@ fn bench_slices(
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    const VALUED: [&str; 33] = [
+    const VALUED: [&str; 38] = [
         "--label",
+        "--from",
+        "--to",
+        "--leave-out",
+        "--carry-export",
+        "--carry-into",
         "--make-template",
         "--loo",
         "--template",
@@ -256,7 +275,10 @@ fn main() -> Result<()> {
         if samples.is_empty() {
             bail!("--make-template OUT SAMPLE...: no sample given");
         }
-        let t = template::Template::new(samples);
+        let t = template::Template::new(samples).with_postures(
+            &opt("--from").unwrap_or_default(),
+            &opt("--to").unwrap_or_default(),
+        );
         t.write(Path::new(&out))?;
         println!("template of {} patients written to {out}", t.samples.len());
         print_template(&t);
@@ -266,9 +288,20 @@ fn main() -> Result<()> {
         print_template(&template::Template::read(Path::new(&f))?);
         return Ok(());
     }
-    let tmpl = opt("--template")
+    let mut tmpl = opt("--template")
         .map(|f| template::Template::read(Path::new(&f)))
         .transpose()?;
+    if let (Some(t), Some(l)) = (&tmpl, opt("--leave-out")) {
+        let kept = t
+            .without(&l)
+            .ok_or_else(|| anyhow!("--leave-out {l}: no sample of the template has that label"))?;
+        eprintln!(
+            "left out {l}: {} of {} patients",
+            kept.samples.len(),
+            t.samples.len()
+        );
+        tmpl = Some(kept);
+    }
 
     // ---- the states ----
     let phantom = has("--phantom");
@@ -298,7 +331,9 @@ fn main() -> Result<()> {
         eprintln!("simulated: {}", params.describe());
         vec![a, b]
     } else {
-        if folders.len() < 2 && !(tmpl.is_some() && folders.len() == 1) {
+        if folders.len() < 2 && !(tmpl.is_some() && folders.len() == 1)
+            || tmpl.is_some() && folders.len() > 2
+        {
             bail!(
                 "usage: posture_cli <STATE_A> <STATE_B> [...] | --phantom | <CT> --simulate tx,ty,tz,rx,ry,rz"
             );
@@ -499,9 +534,21 @@ fn main() -> Result<()> {
     for (level, line) in &v.lines {
         println!("  [{}] {line}", level.label());
     }
+    for line in &o.model.provenance {
+        println!("provenance: {line}");
+    }
     if has("--folds") {
         print_folds(&o);
     }
+    // ---- a prediction against the scan it stands for ----
+    let checked = match (&tmpl, states.len()) {
+        (Some(_), 2) => {
+            let c = wp::check_prediction(&o, &states[0], &states[1], &req, &Progress::default())?;
+            print_check(&c);
+            Some(c)
+        }
+        _ => None,
+    };
     if let Some(n) = opt("--bench-slices") {
         let n: usize = n.parse().map_err(|e| anyhow!("--bench-slices {n}: {e}"))?;
         bench_slices(&o.model, &studies, n.max(1))?;
@@ -533,7 +580,7 @@ fn main() -> Result<()> {
                 Some("scanner") => wp::CarryAlign::Scanner,
                 Some(a) => bail!("--carry-align {a}: rigid or scanner"),
             };
-            let (v, line) = wp::carry_image(
+            let (to_other, line) = wp::carry_alignment(
                 &studies[0].volume,
                 &other.volume,
                 &align,
@@ -541,13 +588,17 @@ fn main() -> Result<()> {
                 &Progress::default(),
             )?;
             println!("carried image: {line}");
+            let mut v = apply::resample(&other.volume, &studies[0].volume.grid(), |x| {
+                to_other.map(x)
+            });
+            v.frame_of_reference_uid = studies[0].volume.frame_of_reference_uid.clone();
             images[0] = Arc::new(v);
             if show.window().is_none() {
                 window = other.default_window;
             }
-            true
+            Some((other, to_other))
         }
-        None => false,
+        None => None,
     };
     if let Some(gif) = opt("--gif") {
         let mut fp = film::FilmParams::centred(&o.model.grid, show, window);
@@ -628,13 +679,21 @@ fn main() -> Result<()> {
                 s.organs.len()
             );
         }
-        let last = studies.last().unwrap();
+        // A prediction stays in the first scan's frame.
+        let last = if tmpl.is_some() {
+            &studies[0]
+        } else {
+            studies.last().unwrap()
+        };
         wp::export_registration(
             &o.model,
             &studies[0],
             &last.volume.frame_of_reference_uid,
             &out.join("posture_reg.dcm"),
         )?;
+        if let Some(c) = &checked {
+            std::fs::write(out.join("check.csv"), check_csv(c))?;
+        }
         let frames = num("--frames", 0.0)? as usize;
         if frames > 0 {
             let dir = out.join("frames");
@@ -665,10 +724,10 @@ fn main() -> Result<()> {
             println!("{} key frames in {}", kf.len(), dir.display());
         }
         if let Some(at) = opt("--export").filter(|_| {
-            if carried {
-                println!("--export: a carried image is not written as DICOM (frames and GIF only)");
+            if carried.is_some() {
+                println!("--export: the carried image is written by --carry-export");
             }
-            !carried
+            carried.is_none()
         }) {
             let at: f64 = at.parse().map_err(|e| anyhow!("--export {at}: {e}"))?;
             let dir = out.join(format!("frame_{at:.2}"));
@@ -691,7 +750,188 @@ fn main() -> Result<()> {
         }
         println!("written to {}", out.display());
     }
+
+    // ---- the carried image at the last state, as DICOM ----
+    if let (Some((other, to_other)), Some(dir)) = (&carried, opt("--carry-export")) {
+        let dir = PathBuf::from(dir);
+        let k = o.model.states.len() - 1;
+        // The study it goes into: the last scan's (a prediction's: the
+        // first's, whose frame it stays in), or one of the same geometry.
+        let own = if tmpl.is_some() {
+            &studies[0]
+        } else {
+            &studies[k]
+        };
+        let into = opt("--carry-into")
+            .map(|f| load(Path::new(&f)))
+            .transpose()?;
+        let target = match &into {
+            Some(t) => {
+                let (a, b) = (t.volume.grid(), own.volume.grid());
+                let same = a.dims == b.dims
+                    && (a.origin - b.origin).length() < 0.05
+                    && (0..3).all(|i| (a.spacing[i] - b.spacing[i]).abs() < 1e-3)
+                    && (a.row_dir - b.row_dir).length() < 1e-4
+                    && (a.col_dir - b.col_dir).length() < 1e-4;
+                if !same {
+                    bail!("--carry-into: its series does not have the last state's geometry");
+                }
+                t
+            }
+            None => own,
+        };
+        let label = &o.model.states[k].label;
+        let vol = wp::carry_to_state(
+            &o.model,
+            &other.volume,
+            to_other,
+            k,
+            &target.volume.frame_of_reference_uid,
+        )?;
+        let modality = other
+            .series
+            .get(other.active_series)
+            .map(|s| s.modality.clone())
+            .unwrap_or_default();
+        let caveat = if wp::is_predicted(&o.model) {
+            wp::PREDICTION_CAVEAT
+        } else {
+            wp::CAVEAT
+        };
+        let e = wp::export_carried(
+            &vol,
+            target,
+            other,
+            &format!("Posture model: {modality} at {label}"),
+            &format!(
+                "{modality} of the first position carried along the posture model to {label}; {}",
+                caveat
+            ),
+            &dir,
+            &Progress::default(),
+        )?;
+        for (plane, tag) in [
+            (ViewPlane::Axial, "axial"),
+            (ViewPlane::Sagittal, "sagittal"),
+            (ViewPlane::Coronal, "coronal"),
+        ] {
+            png(
+                &vol,
+                plane,
+                other.default_window,
+                &dir.join(format!("{tag}.png")),
+            )?;
+        }
+        println!(
+            "carried {modality} at {label}: {} images ({}x{}x{} at {:.2}x{:.2}x{:.2} mm) in {}",
+            e.image_files.len(),
+            vol.dims[0],
+            vol.dims[1],
+            vol.dims[2],
+            vol.spacing[0],
+            vol.spacing[1],
+            vol.spacing[2],
+            dir.display()
+        );
+    }
     Ok(())
+}
+
+/// A prediction against its scan: per structure and for the image, the
+/// prediction beside no motion at all.
+fn print_check(c: &wp::PredictionCheck) {
+    println!();
+    println!(
+        "check against the real scan, laid by {} (fit {}):",
+        c.root,
+        c.root_fit_mm
+            .map_or("-".into(), |v| format!("{v:.2} mm rms"))
+    );
+    println!(
+        "{:<26} {:>6} {:>9} {:>9} {:>11} {:>11}",
+        "structure", "body", "Dice", "still", "centroid", "still"
+    );
+    for (r, still) in c.tables.structures.iter().zip(&c.still) {
+        let (Some(a), Some(b)) = (r.check, still) else {
+            continue;
+        };
+        println!(
+            "{:<26} {:>6} {:>9.3} {:>9.3} {:>9.1}mm {:>9.1}mm{}",
+            r.name,
+            if r.used { "yes" } else { "" },
+            a.dice,
+            b.dice,
+            a.centroid_mm,
+            b.centroid_mm,
+            if r.is_cut() { "  (cut)" } else { "" }
+        );
+    }
+    for (g, name) in c
+        .groups()
+        .iter()
+        .zip(["bones (the bodies)", "the other structures, not cut"])
+    {
+        if g.structures == 0 {
+            continue;
+        }
+        println!(
+            "  {name}: {} - Dice {:.3} (still {:.3}), centroid {:.1} mm (still {:.1} mm)",
+            g.structures, g.dice, g.dice_still, g.centroid_mm, g.centroid_still_mm
+        );
+    }
+    let line = |what: &str, e: &Option<rust_dicom_station::sct::eval::EvalResult>| {
+        if let Some(e) = e {
+            let classes: Vec<String> = e
+                .classes
+                .iter()
+                .map(|c| format!("{} {:.0}", c.name, c.m.mae))
+                .collect();
+            println!(
+                "  image {what}: MAE {:.1} HU, ME {:+.1} HU, RMSE {:.1} HU over {} voxels ({}), SSIM {:.3}",
+                e.overall.mae,
+                e.overall.me,
+                e.overall.rmse,
+                e.overall.voxels,
+                classes.join(", "),
+                e.ssim
+            );
+        }
+    };
+    line("predicted", &c.image);
+    line("still    ", &c.image_still);
+}
+
+/// [`print_check`] as CSV: a row per structure, then the images.
+fn check_csv(c: &wp::PredictionCheck) -> Vec<u8> {
+    let mut out = String::from(
+        "structure,body,cut,dice,dice_still,centroid_mm,centroid_still_mm,hd95_mm,hd95_still_mm\n",
+    );
+    for (r, still) in c.tables.structures.iter().zip(&c.still) {
+        let (Some(a), Some(b)) = (r.check, still) else {
+            continue;
+        };
+        out.push_str(&format!(
+            "{},{},{},{:.4},{:.4},{:.2},{:.2},{:.2},{:.2}\n",
+            r.name.replace(',', " "),
+            u8::from(r.used),
+            u8::from(r.is_cut()),
+            a.dice,
+            b.dice,
+            a.centroid_mm,
+            b.centroid_mm,
+            a.hd95_mm,
+            b.hd95_mm
+        ));
+    }
+    for (what, e) in [("predicted", &c.image), ("still", &c.image_still)] {
+        if let Some(e) = e {
+            out.push_str(&format!(
+                "image {what},,,mae {:.2},me {:.2},rmse {:.2},ssim {:.4},,\n",
+                e.overall.mae, e.overall.me, e.overall.rmse, e.ssim
+            ));
+        }
+    }
+    rust_dicom_station::motion::csv_file_bytes(&out)
 }
 
 /// Where the path's end folds or nearly folds, by the two bodies nearest.

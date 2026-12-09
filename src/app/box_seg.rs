@@ -589,7 +589,8 @@ impl ViewerApp {
         };
         let window = match self.medsam2.window {
             WindowSource::Viewport => {
-                let (c, w) = self.window_of(slot);
+                // Applied to the stored values, so in their units.
+                let (c, w) = self.window_raw_of(slot);
                 Window::from_width_level(w, c)
             }
             WindowSource::Preset(i) => {
@@ -1034,6 +1035,7 @@ mod tests {
         use crate::geometry::Vec3;
         let dims = [64, 48, 10];
         Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
             data: vec![0i16; dims[0] * dims[1] * dims[2]],
             dims,
             spacing: [1.0, 1.0, 2.0],

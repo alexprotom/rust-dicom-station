@@ -260,6 +260,29 @@ deformation, and the result is the two composed - typically a global
 registration, then a local refinement on the structure that matters, leaving
 the rest of the patient on the global result.
 
+## Rigid by mutual information (two modalities)
+
+The elastix engine minimises mean squares, which needs the two images on
+one grey scale: two CTs, not an MR and a CT. `registration::mutual`
+(`register_rigid_mi`) lays one image onto another of a different modality
+by the normalised mutual information `(H(F) + H(M)) / H(F, M)` (Studholme
+1999) of a Mattes joint histogram (32 bins, the cubic B-spline Parzen window
+on the looked-up image, both ranges from the 0.5th to the 99.5th
+percentile). Its samples are the body voxels (above -500 for a CT, a tenth
+of the way up the range otherwise) of the image whose body is the smaller -
+an MR of the pelvis inside a CT of the abdomen and pelvis - and the measure
+is `1 + (NMI - 1) * overlap`, so a pose keeping a sliver of the edge does not
+outbid one keeping the anatomy. Levels of 8, 4 and 2.5 mm (both images
+blurred to half the spacing); at the coarsest, Powell's method from 125
+shifts on a grid of 40 mm steps to 80 mm and from the two bodies' centroids
+on each other, the four best searched on and the best refined. Rotations
+start at zero (a head-first and a feet-first supine scan share their patient
+axes). Deterministic: the same samples and starts every time, a serial sum.
+It is how the posture model lays a supine MR onto the supine CT before
+carrying it ([posture-model.md](posture-model.md)); a unit test finds a
+shift of 25 mm and a turn of 4 degrees between a CT and an "MR" whose grey
+values are remapped out of order, to within 2.5 mm.
+
 ## Registration by structures
 
 *Align by structures*, a sub-section of the Image registration section,

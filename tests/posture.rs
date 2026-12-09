@@ -1329,6 +1329,52 @@ fn a_template_of_phantoms_predicts_the_hinge_from_one_scan() {
     .expect("the prediction builds");
     assert_eq!(o.model.states.len(), 2);
     assert_eq!(o.images.len(), 2);
+    assert!(rust_dicom_station::workflow::posture::is_predicted(
+        &o.model
+    ));
+
+    // Against the scan it stands for: that phantom's second state, laid on
+    // the first by the root bone. The turned bone and the image are far
+    // nearer the scan than no motion at all leaves them.
+    let st = states(&pair);
+    let c = rust_dicom_station::workflow::posture::check_prediction(
+        &o,
+        &st[0],
+        &st[1],
+        &request(Mode::Diffeomorphic),
+        &Progress::default(),
+    )
+    .expect("the check runs");
+    let turned = if c.root == "BONE_UPPER" {
+        "BONE_LOWER"
+    } else {
+        "BONE_UPPER"
+    };
+    let i = c
+        .tables
+        .structures
+        .iter()
+        .position(|r| r.name == turned)
+        .expect("the turned bone has a row");
+    let (pred, still) = (
+        c.tables.structures[i].check.expect("checked"),
+        c.still[i].expect("checked"),
+    );
+    assert!(
+        pred.dice > 0.8 && pred.dice > still.dice + 0.2,
+        "{turned}: predicted {pred:?}, still {still:?}"
+    );
+    assert!(pred.centroid_mm < 3.0, "{pred:?}");
+    let (im, im0) = (
+        c.image.as_ref().expect("the images compare"),
+        c.image_still.as_ref().expect("the images compare"),
+    );
+    assert!(
+        im.overall.mae < 0.6 * im0.overall.mae,
+        "MAE {} HU predicted, {} HU still",
+        im.overall.mae,
+        im0.overall.mae
+    );
     let (up, low) = (
         o.model.body_pose("BONE_UPPER", 1.0).expect("upper"),
         o.model.body_pose("BONE_LOWER", 1.0).expect("lower"),
@@ -1361,4 +1407,121 @@ fn a_template_of_phantoms_predicts_the_hinge_from_one_scan() {
         .filter(|(x, y)| (**x as f32 - **y as f32).abs() > 200.0)
         .count();
     assert!(moved > 100, "{moved} voxels changed");
+}
+
+/// An MR of the first position - here the first state's slices relabelled
+/// as an MR series, in its frame - carried along the model to the second
+/// state: its own grid turned with the anchor, its lower bone where the
+/// second scan has it (laid by the anchor alone, it is not), written as an
+/// MR of the second state's study and frame of reference and read back as
+/// one.
+#[test]
+fn another_image_is_carried_into_the_second_scan_as_its_own_modality() {
+    use dicom_core::VR;
+    use dicom_dictionary_std::tags;
+    use rust_dicom_station::workflow::posture::{
+        carry_alignment, carry_to_state, export_carried, CarryAlign,
+    };
+    let dir = common::target_dir("posture-carry-mr");
+    let params = ArticulatedParams::default();
+    let [a, b] = gen_test_data::generate_articulated(&dir, &params, &Progress::default()).unwrap();
+    let mr = dir.join("mr");
+    std::fs::create_dir_all(&mr).unwrap();
+    let series = rust_dicom_station::dicom_export::new_uid();
+    for e in std::fs::read_dir(&a).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.starts_with("CT_") {
+            continue;
+        }
+        rust_dicom_station::dicom_export::copy_patched(
+            &e.path(),
+            &mr.join(name.replace("CT_", "MR_")),
+            &[
+                (tags::MODALITY, VR::CS, "MR".into()),
+                (
+                    tags::SOP_CLASS_UID,
+                    VR::UI,
+                    rust_dicom_station::sop::SOP_MR.into(),
+                ),
+                (tags::SERIES_INSTANCE_UID, VR::UI, series.clone()),
+                (tags::SCANNING_SEQUENCE, VR::CS, "SE".into()),
+                (tags::ECHO_TIME, VR::DS, "90".into()),
+                (tags::MAGNETIC_FIELD_STRENGTH, VR::DS, "1.5".into()),
+            ],
+        )
+        .unwrap();
+    }
+    let load = |f: &std::path::Path| loader::load_directory(f, &Progress::default()).unwrap();
+    let pair = [load(&a), load(&b)];
+    let other = load(&mr);
+    assert!(other.has_volume());
+    let o = run(&pair, Mode::Diffeomorphic);
+    let (t, line) = carry_alignment(
+        &pair[0].volume,
+        &other.volume,
+        &CarryAlign::Scanner,
+        3.0,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert!(line.contains("scanner"), "{line}");
+    let b_for = pair[1].volume.frame_of_reference_uid.clone();
+    let vol = carry_to_state(&o.model, &other.volume, &t, 1, &b_for).unwrap();
+    assert_eq!(vol.dims, other.volume.dims, "the image keeps its grid");
+    assert_eq!(vol.frame_of_reference_uid, b_for);
+
+    // The lower bone of the second scan: bone in the carried MR, and not
+    // in the MR laid by the anchor alone.
+    let gb = pair[1].volume.grid();
+    let lower = pair[1].structure_sets[0]
+        .rois
+        .iter()
+        .find(|r| r.name == "BONE_LOWER")
+        .unwrap();
+    let mask = rust_dicom_station::segmentation::rasterize_roi(&gb, lower).unwrap();
+    let on_b = apply::resample(&vol, &gb, |y| y);
+    let into = o.model.to_state[1].inverse();
+    let laid = apply::resample(&other.volume, &gb, |y| t.map(into.map(y)));
+    let bone = |v: &rust_dicom_station::volume::Volume| {
+        let (mut n, mut hit) = (0usize, 0usize);
+        for (i, &m) in mask.iter().enumerate() {
+            if m != 0 {
+                n += 1;
+                hit += usize::from(v.data[i] > 400);
+            }
+        }
+        hit as f64 / n.max(1) as f64
+    };
+    let (carried, still) = (bone(&on_b), bone(&laid));
+    assert!(
+        carried > 0.8 && still < 0.6,
+        "the lower bone is bone in {carried:.2} of its voxels carried, {still:.2} laid by the anchor"
+    );
+
+    // An MR of the second scan's study and frame.
+    let out = dir.join("out");
+    let e = export_carried(
+        &vol,
+        &pair[1],
+        &other,
+        "MR at B",
+        "carried",
+        &out,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(e.image_files.len(), vol.dims[2]);
+    let back = load(&out.join("image"));
+    let s = &back.series[back.active_series];
+    assert_eq!(s.modality, "MR");
+    assert_eq!(back.volume.frame_of_reference_uid, b_for);
+    assert_eq!(s.study_uid, pair[1].series[pair[1].active_series].study_uid);
+    let h = rust_dicom_station::dicomfile::open_header(&e.image_files[0])
+        .unwrap()
+        .into_inner();
+    let get = |tag| rust_dicom_station::loader::str_of(&h, tag).unwrap_or_default();
+    assert_eq!(get(tags::SOP_CLASS_UID), rust_dicom_station::sop::SOP_MR);
+    assert_eq!(get(tags::SCANNING_SEQUENCE), "SE");
+    assert_eq!(get(tags::ECHO_TIME), "90");
+    assert_eq!(get(tags::RESCALE_TYPE), "US");
 }

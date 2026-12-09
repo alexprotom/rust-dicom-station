@@ -2182,7 +2182,7 @@ impl ViewerApp {
         }
         if let Some((dx, dy)) = wl_delta {
             let (c, w) = self.window_of(slot);
-            let w = (w * (1.0 + dx * 0.005)).clamp(1.0, 30000.0);
+            let w = (w * (1.0 + dx * 0.005)).clamp(self.min_window_width(slot), 30000.0);
             self.set_window(slot, c + dy * w * 0.002, w);
             self.forget_preset(slot);
         }
@@ -2493,7 +2493,10 @@ impl ViewerApp {
                 vol.extract_slice(plane, slice, &mut slice_buf);
                 view.slice_key = Some(slice_key);
             }
-            render::slice_to_gray(&slice_buf, wc, ww, w, &mut gray);
+            // The window is in values; the slice in stored units, which
+            // differ where the volume kept a file's finer steps (RSP).
+            let (rc, rw) = vol.rescale.window_to_raw((wc, ww));
+            render::slice_to_gray(&slice_buf, rc, rw, w, &mut gray);
             // Moved straight into the texture: keeping a second copy around
             // as a scratch buffer only bought an extra full-image memcpy.
             let img = ColorImage::new([w, h], gray);
@@ -2781,7 +2784,6 @@ impl ViewerApp {
         };
         let fixed_slot = reg.fixed_slot;
         let (wc, ww) = self.window_of(slot);
-        let ww = ww.max(1.0);
         let weight = self.fusion_weight.clamp(0.0, 1.0);
 
         let a = &mut self.slots[slot];
@@ -2859,15 +2861,21 @@ impl ViewerApp {
         let slice_buf = &view.slice_buf;
         let samples = &view.fusion_samples;
 
+        // The window is in values, the two images in their own stored
+        // units: each goes through its own map first.
+        let ww = ww.max(avol.rescale.min_width());
         let lo = wc - ww * 0.5;
         let scale = 255.0 / ww;
         let wl = |v: f32| -> f32 { ((v - lo) * scale).clamp(0.0, 255.0) };
+        let (ra, rb) = (avol.rescale, bvol.rescale);
 
         let mut pixels = vec![Color32::BLACK; w * h];
         pixels.par_chunks_mut(w).enumerate().for_each(|(py, row)| {
             for (px, out) in row.iter_mut().enumerate() {
-                let a_gray = wl(slice_buf[py * w + px] as f32);
-                let b_gray = samples[py * w + px].map(wl).unwrap_or(0.0);
+                let a_gray = wl(ra.value(f64::from(slice_buf[py * w + px])) as f32);
+                let b_gray = samples[py * w + px]
+                    .map(|v| wl(rb.value(f64::from(v)) as f32))
+                    .unwrap_or(0.0);
                 let g = a_gray + (b_gray - a_gray) * weight;
                 *out = Color32::from_rgb(a_gray as u8, g as u8, a_gray as u8);
             }

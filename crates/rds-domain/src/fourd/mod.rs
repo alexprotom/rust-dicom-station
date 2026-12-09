@@ -748,6 +748,7 @@ mod tests {
             series_number: None,
             temporal_id: None,
             suv_bw: None,
+            rescale_type: String::new(),
             frame_of_reference_uid: String::new(),
             series_datetime: String::new(),
             files: Vec::new(),

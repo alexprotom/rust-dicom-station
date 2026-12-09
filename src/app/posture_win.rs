@@ -2514,7 +2514,11 @@ impl ViewerApp {
                     }
                 });
         }
-        ui.weak(CAVEAT_LINE);
+        ui.weak(if wp::is_predicted(&b.model) {
+            PREDICTED_LINE
+        } else {
+            CAVEAT_LINE
+        });
         // ---- what it writes ----
         let busy = self.posture.export_job.is_some();
         let mut act: Option<u8> = None;
@@ -2636,6 +2640,11 @@ impl ViewerApp {
 const CAVEAT_LINE: &str = "An interpolation between what was scanned: for looking at and \
                            measuring along the path, not for planning a treatment on.";
 
+/// The same for a second state predicted from a template.
+const PREDICTED_LINE: &str = "A prediction from how a cohort moved, not a scan of this patient \
+                              in that position: for looking at and measuring along, not for \
+                              planning a treatment on.";
+
 /// A series to stand in when a study has none (never the case for a state,
 /// which has an image).
 trait OrDefaultSeries {
@@ -2657,6 +2666,7 @@ impl OrDefaultSeries for Option<loader::SeriesInfo> {
             series_number: None,
             temporal_id: None,
             suv_bw: None,
+            rescale_type: String::new(),
             frame_of_reference_uid: String::new(),
             series_datetime: String::new(),
             files: Vec::new(),

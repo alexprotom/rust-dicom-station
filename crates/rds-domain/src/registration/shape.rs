@@ -328,6 +328,7 @@ pub fn distance_volume_on(grid: &Grid, mask: &[u8]) -> Volume {
         .collect();
     let reach = (DISTANCE_REACH_MM * DISTANCE_SCALE) as i16;
     Volume {
+        rescale: crate::volume::Rescale::IDENTITY,
         data,
         dims,
         spacing: grid.spacing,

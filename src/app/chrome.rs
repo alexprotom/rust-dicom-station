@@ -667,6 +667,16 @@ impl ViewerApp {
                     let modality = self.shown_modality(slot);
                     let is_ct = modality == "CT" || modality.is_empty();
                     let (mut c, mut w) = self.window_of(slot);
+                    // What the volume's values are made of: whole units, or
+                    // a file's finer steps (a proton CT's RSP at 0.001).
+                    let rescale = self.slots[slot]
+                        .study
+                        .as_ref()
+                        .map_or(crate::volume::Rescale::IDENTITY, |s| s.volume.rescale);
+                    let floor = rescale.min_width();
+                    let shown = rescale.decimals();
+                    let decimals = shown.max(1);
+                    let finest = 10f32.powi(-(decimals as i32));
                     let several = self.open_slots().len() > 1;
                     ui.label(if several {
                         format!("W/L {}:", SLOT_NAMES[slot])
@@ -674,14 +684,32 @@ impl ViewerApp {
                         "W/L:".to_string()
                     })
                     .on_hover_text("Window / level. Right-drag in a view too.");
+                    // Both fields step with the width, as the right-drag in
+                    // a view does: 2 and 4 HU a pixel at a soft-tissue
+                    // window of 400, down to a tenth of a HU at a window a
+                    // few HU wide, where whole steps of 2 would jump the
+                    // level across the window in a pixel or two. The finest
+                    // step is the last decimal the fields show (a tenth for
+                    // whole units, a thousandth for RSP at a slope of
+                    // 0.001): a finer one would round away under the arrow
+                    // keys. The width stops at `Rescale::min_width`: 1 HU,
+                    // where one grey level is 1/255 HU and any two values
+                    // are told apart; ten stored steps for finer values.
+                    let step = w.max(floor);
                     let mut changed = ui
-                        .add(egui::DragValue::new(&mut c).speed(2.0).prefix("C "))
+                        .add(
+                            egui::DragValue::new(&mut c)
+                                .speed((step * 0.005).max(finest))
+                                .max_decimals(decimals)
+                                .prefix("C "),
+                        )
                         .changed();
                     changed |= ui
                         .add(
                             egui::DragValue::new(&mut w)
-                                .speed(4.0)
-                                .range(1.0..=20000.0)
+                                .speed((step * 0.01).max(finest))
+                                .max_decimals(decimals)
+                                .range(floor..=20000.0)
                                 .prefix("W "),
                         )
                         .changed();
@@ -742,7 +770,7 @@ impl ViewerApp {
                                 if ui
                                     .selectable_label(
                                         current == Some(i),
-                                        format!("{name}  (C {c:.0} / W {w:.0})"),
+                                        format!("{name}  (C {c:.shown$} / W {w:.shown$})"),
                                     )
                                     .clicked()
                                 {
@@ -772,9 +800,9 @@ impl ViewerApp {
                             .as_ref()
                             .filter(|_| self.slots[slot].has_volume())
                         {
-                            let v = &study.volume;
-                            let c = (v.min_value as f32 + v.max_value as f32) * 0.5;
-                            let w = (v.max_value as f32 - v.min_value as f32).max(1.0);
+                            let (lo, hi) = study.volume.value_range();
+                            let c = ((lo + hi) * 0.5) as f32;
+                            let w = ((hi - lo) as f32).max(floor);
                             self.set_window(slot, c, w);
                             self.forget_preset(slot);
                         }
@@ -944,21 +972,28 @@ impl ViewerApp {
                         c[1].round() as i64,
                         c[2].round() as i64
                     ));
-                    if let Some(hu) = v.get(
+                    if let Some(value) = v.value_at(
                         c[0].round() as i64,
                         c[1].round() as i64,
                         c[2].round() as i64,
                     ) {
-                        // Hounsfield units are a CT's; an MR's or a PET's
-                        // values are the scanner's, with no unit to name.
-                        let m = study
+                        // Named by the series' unit: HU for a CT, what its
+                        // Rescale Type says where it says (a proton CT's
+                        // RSP); an MR's or a PET's values are the scanner's,
+                        // with no unit to name. As many decimals as one
+                        // stored step needs: none for whole units.
+                        let (m, unit) = study
                             .series
                             .get(study.active_series)
-                            .map(|s| s.modality.trim().to_uppercase())
+                            .map(|s| (s.modality.trim().to_uppercase(), s.unit().to_string()))
                             .unwrap_or_default();
-                        ui.monospace(match m.as_str() {
-                            "CT" | "" => format!("{hu:5} HU"),
-                            other => format!("{other} value {hu}"),
+                        let d = v.rescale.decimals();
+                        ui.monospace(if m.is_empty() {
+                            format!("{value:5.d$} HU")
+                        } else if !unit.is_empty() {
+                            format!("{value:5.d$} {unit}")
+                        } else {
+                            format!("{m} value {value:.d$}")
                         });
                     }
                     // The structures and segments drawn at the crosshair,

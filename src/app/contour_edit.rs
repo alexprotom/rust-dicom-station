@@ -839,7 +839,7 @@ impl ViewerApp {
             return None;
         }
         let (bw, bh) = (u1 - u0 + 1, v1 - v0 + 1);
-        let (wc, ww) = self.window_of(slot);
+        let (wc, ww) = self.window_raw_of(slot);
         let (lo_v, hi_v) = band.limits(wc, ww, self.brush_sensitivity);
         let value = |u: usize, v: usize| -> f32 {
             let mut idx = [0usize; 3];
@@ -987,7 +987,7 @@ impl ViewerApp {
             self.finish_ball();
         }
         let band = (self.brush_band != EdgeBand::None).then(|| {
-            let (wc, ww) = self.window_of(slot);
+            let (wc, ww) = self.window_raw_of(slot);
             self.brush_band.limits(wc, ww, self.brush_sensitivity)
         });
         let Some(vol) = self.slots[slot].study.as_ref().map(|s| &s.volume) else {
@@ -1614,7 +1614,7 @@ impl ViewerApp {
         }
         let [ua, va] = contours::plane_axes(axis);
         let (nu, nv) = (vol.dims[ua], vol.dims[va]);
-        let window = self.window_of(slot);
+        let window = self.window_raw_of(slot);
         let margin = REACH_PX.ceil() as usize + 2;
         for s in stack.slices.iter_mut() {
             if s.region.is_empty() || s.level >= vol.dims[axis] {

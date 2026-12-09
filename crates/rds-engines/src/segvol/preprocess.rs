@@ -668,6 +668,7 @@ mod tests {
 
     fn axial(dims: [usize; 3]) -> Volume {
         Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
             data: vec![0i16; dims[0] * dims[1] * dims[2]],
             dims,
             spacing: [1.0, 1.0, 1.0],

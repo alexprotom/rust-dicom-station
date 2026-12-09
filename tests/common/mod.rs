@@ -643,3 +643,70 @@ pub fn study_with_radiographs(dir: &Path, kv: usize) -> (PathBuf, PathBuf, Vec<P
     }
     (study_dir, ct, files)
 }
+
+// ---------------------------------------------------------------------------
+// A proton CT in RSP (values finer than one unit, `volume::Rescale`)
+// ---------------------------------------------------------------------------
+
+/// A small proton CT as pct-recon writes one: Modality CT, signed 16-bit
+/// stored values 0..2474 under Rescale Slope 0.001, Rescale Type RSP.
+pub fn rsp_volume() -> rust_dicom_station::volume::Volume {
+    use rust_dicom_station::geometry::Vec3;
+    use rust_dicom_station::volume::{Rescale, Volume};
+    let dims = [9, 7, 5];
+    let data: Vec<i16> = (0..dims[0] * dims[1] * dims[2])
+        .map(|n| ((n * 37 + n / 9 * 11) % 2475) as i16)
+        .collect();
+    let (lo, hi) = (*data.iter().min().unwrap(), *data.iter().max().unwrap());
+    Volume {
+        data,
+        rescale: Rescale {
+            slope: 0.001,
+            intercept: 0.0,
+        },
+        dims,
+        spacing: [2.0, 2.0, 2.5],
+        origin: Vec3::new(-8.0, -6.0, 10.0),
+        row_dir: Vec3::new(1.0, 0.0, 0.0),
+        col_dir: Vec3::new(0.0, 1.0, 0.0),
+        normal: Vec3::new(0.0, 0.0, 1.0),
+        frame_of_reference_uid: "1.2.826.0.1.3680043.10.1.77".into(),
+        min_value: lo,
+        max_value: hi,
+    }
+}
+
+/// Write `vol` as a derived image series (the station's own writer) of a
+/// CT source with `rescale_type` into `dir`, and return the folder.
+pub fn derived_series(
+    dir: &Path,
+    vol: &rust_dicom_station::volume::Volume,
+    rescale_type: &str,
+) -> PathBuf {
+    let dir = dir.to_path_buf();
+    let source = loader::SeriesInfo {
+        modality: "CT".into(),
+        rescale_type: rescale_type.into(),
+        patient_id: "PCT0001".into(),
+        patient_name: "PCT^Phantom".into(),
+        study_uid: "1.2.826.0.1.3680043.10.1.78".into(),
+        ..Default::default()
+    };
+    let uid = rust_dicom_station::dicom_export::new_uid();
+    rust_dicom_station::dicom_export::write_derived_image_series(
+        vol,
+        &source,
+        &dir,
+        &rust_dicom_station::dicom_export::DerivedImage {
+            series_uid: &uid,
+            description: "Proton CT (RSP)",
+            derivation: "test",
+            series_number: 17,
+            window: (1.0, 2.0),
+            made_by: "test",
+        },
+        &Progress::default(),
+    )
+    .expect("series written");
+    dir
+}

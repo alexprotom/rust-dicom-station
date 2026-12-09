@@ -185,12 +185,117 @@ impl Grid {
     }
 }
 
-/// A scalar image volume in HU (or raw modality units), i16 storage.
+/// What a stored voxel value stands for: `value = raw * slope + intercept`,
+/// in the unit of its series (HU, RSP, Bq/ml...).
+///
+/// The identity for nearly every volume: a CT in Hounsfield units, an MR,
+/// anything computed here, is stored in whole units, `data` *is* the value,
+/// and every engine, threshold and table that reads `data` as HU reads it
+/// right. The map is anything else only where the loader kept a file's
+/// stored integers because whole units would have destroyed the image: a
+/// proton CT in relative stopping power (Rescale Slope 0.001, values 0 to
+/// 2.5) rounded to whole units is the three values 0, 1 and 2. Such a
+/// volume is exact - the 16-bit integers the file holds - and whatever
+/// *shows* a value (the grey, the readout, a window, an export) goes
+/// through this map. Something that reads `data` as HU sees the stored
+/// integers instead of the rounded values it would otherwise get, which is
+/// no less meaningful: Hounsfield thresholds and the segmentation engines
+/// have nothing to say about an RSP image either way.
+///
+/// The loader makes a non-identity map only with `0 < slope < 1`, so a
+/// larger stored value is always a larger value and a window converts to
+/// stored units without turning over ([`Rescale::window_to_raw`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rescale {
+    pub slope: f64,
+    pub intercept: f64,
+}
+
+impl Rescale {
+    /// Stored values are the values: every volume but the few above.
+    pub const IDENTITY: Rescale = Rescale {
+        slope: 1.0,
+        intercept: 0.0,
+    };
+
+    #[inline]
+    pub fn is_identity(self) -> bool {
+        self == Rescale::IDENTITY
+    }
+
+    /// The value a stored integer stands for.
+    #[inline]
+    pub fn value(self, raw: f64) -> f64 {
+        raw * self.slope + self.intercept
+    }
+
+    /// The stored value (fractional) a value would have.
+    #[inline]
+    pub fn raw(self, value: f64) -> f64 {
+        (value - self.intercept) / self.slope
+    }
+
+    /// A window (centre, width) in values as the same window in stored
+    /// units, for whatever windows `data` directly.
+    pub fn window_to_raw(self, (centre, width): (f32, f32)) -> (f32, f32) {
+        if self.is_identity() {
+            return (centre, width);
+        }
+        (
+            self.raw(centre as f64) as f32,
+            (width as f64 / self.slope.abs()) as f32,
+        )
+    }
+
+    /// A window in stored units (one computed from `data`, a percentile)
+    /// as the same window in values.
+    pub fn window_from_raw(self, (centre, width): (f32, f32)) -> (f32, f32) {
+        if self.is_identity() {
+            return (centre, width);
+        }
+        (
+            self.value(centre as f64) as f32,
+            (width as f64 * self.slope.abs()) as f32,
+        )
+    }
+
+    /// The narrowest window worth setting, in values: one unit for whole
+    /// units (one grey level is then 1/255 of a unit, which separates any
+    /// two values), ten stored steps otherwise (0.01 RSP at a slope of
+    /// 0.001).
+    pub fn min_width(self) -> f32 {
+        if self.is_identity() {
+            1.0
+        } else {
+            (10.0 * self.slope.abs()).min(1.0) as f32
+        }
+    }
+
+    /// Decimals a value is printed with: none for whole units, as many as
+    /// one stored step needs otherwise (3 at a slope of 0.001, 4 at
+    /// 0.00025), at most 6.
+    pub fn decimals(self) -> usize {
+        if self.is_identity() || self.slope.abs() >= 1.0 {
+            return 0;
+        }
+        let d = -(self.slope.abs().log10()) - 1e-9;
+        (d.ceil().max(0.0) as usize).min(6)
+    }
+}
+
+/// A scalar image volume, i16 storage, in whole units (HU, the scanner's
+/// numbers) unless [`Volume::rescale`] says otherwise.
 #[derive(Clone)]
 pub struct Volume {
     /// Voxel data, index order: `data[k * nx * ny + j * nx + i]`
-    /// (i = column, j = row, k = slice).
+    /// (i = column, j = row, k = slice). The value a voxel stands for is
+    /// `rescale.value(data[..])`; for nearly every volume that map is the
+    /// identity and `data` is the value itself.
     pub data: Vec<i16>,
+    /// What a stored value stands for: [`Rescale::IDENTITY`] unless the
+    /// file's values are finer than one unit and not Hounsfield (see
+    /// [`Rescale`]). A volume resampled from another carries the other's.
+    pub rescale: Rescale,
     /// Dimensions `[nx, ny, nz]` = [columns, rows, slices].
     pub dims: [usize; 3],
     /// Voxel spacing `[sx, sy, sz]` in mm along i / j / k.
@@ -205,7 +310,8 @@ pub struct Volume {
     pub normal: Vec3,
     /// Frame of Reference UID (used to associate RT objects).
     pub frame_of_reference_uid: String,
-    /// Value range present in the data (for auto window suggestions).
+    /// Range of the stored values present in the data (for auto window
+    /// suggestions); [`Volume::value_range`] is the same in values.
     pub min_value: i16,
     pub max_value: i16,
 }
@@ -229,6 +335,7 @@ impl Volume {
     pub fn empty() -> Volume {
         Volume {
             data: Vec::new(),
+            rescale: Rescale::IDENTITY,
             dims: [0, 0, 0],
             spacing: [1.0, 1.0, 1.0],
             origin: Vec3::new(0.0, 0.0, 0.0),
@@ -269,6 +376,22 @@ impl Volume {
         } else {
             Some(self.index(i as usize, j as usize, k as usize))
         }
+    }
+
+    /// The value of a voxel (through [`Volume::rescale`]), bounds checked.
+    #[inline]
+    pub fn value_at(&self, i: i64, j: i64, k: i64) -> Option<f64> {
+        self.get(i, j, k)
+            .map(|raw| self.rescale.value(f64::from(raw)))
+    }
+
+    /// The range of the values present, `min_value` / `max_value` through
+    /// [`Volume::rescale`].
+    pub fn value_range(&self) -> (f64, f64) {
+        (
+            self.rescale.value(f64::from(self.min_value)),
+            self.rescale.value(f64::from(self.max_value)),
+        )
     }
 
     /// Map fractional voxel indices to patient coordinates (mm).
@@ -491,6 +614,7 @@ impl Volume {
             .fold((i16::MAX, i16::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
         let v = Volume {
             data,
+            rescale: self.rescale,
             dims,
             spacing: self.spacing,
             origin: self.voxel_to_patient(lo[0] as f64, lo[1] as f64, lo[2] as f64),
@@ -533,6 +657,43 @@ mod tests {
         v.origin = Vec3::new(-10.0, -20.0, 30.0);
         v.data = (0..nx * ny * nz).map(|i| i as i16).collect();
         v
+    }
+
+    #[test]
+    fn a_rescale_carries_windows_both_ways_and_prints_its_own_steps() {
+        let id = Rescale::IDENTITY;
+        assert_eq!(id.window_to_raw((40.0, 400.0)), (40.0, 400.0));
+        assert_eq!((id.min_width(), id.decimals()), (1.0, 0));
+
+        // A proton CT: RSP = stored / 1000.
+        let rsp = Rescale {
+            slope: 0.001,
+            intercept: 0.0,
+        };
+        let (c, w) = rsp.window_to_raw((1.0, 0.2));
+        assert!((c - 1000.0).abs() < 1e-3 && (w - 200.0).abs() < 1e-3);
+        let (c, w) = rsp.window_from_raw((1000.0, 200.0));
+        assert!((c - 1.0).abs() < 1e-6 && (w - 0.2).abs() < 1e-6);
+        assert_eq!(rsp.decimals(), 3);
+        assert!((rsp.min_width() - 0.01).abs() < 1e-6);
+        assert_eq!(rsp.value(1032.0), 1.032);
+
+        // An intercept moves the centre, never the width.
+        let pet = Rescale {
+            slope: 0.5,
+            intercept: 16384.0,
+        };
+        assert_eq!(pet.window_to_raw((16384.0 + 50.0, 100.0)), (100.0, 200.0));
+        assert_eq!(pet.raw(pet.value(-2768.0)), -2768.0);
+        assert_eq!(pet.decimals(), 1);
+        assert_eq!(
+            Rescale {
+                slope: 0.00025,
+                intercept: 0.0
+            }
+            .decimals(),
+            4
+        );
     }
 
     #[test]

@@ -55,7 +55,7 @@ use crate::progress::{self, Progress, ProgressSink};
 use crate::propagate::BoxedMask;
 use crate::rtdose::DoseGrid;
 use crate::rtstruct::{Contour, Roi, StructureSet};
-use crate::volume::{Grid, ViewPlane, Volume};
+use crate::volume::{Grid, Rescale, ViewPlane, Volume};
 
 /// Trilinear value of `vol` at `p`, the outermost voxel centres included;
 /// `None` outside.
@@ -115,8 +115,10 @@ fn fill(onto: &Grid, value: impl Fn(Vec3) -> f32 + Sync) -> Vec<f32> {
     out
 }
 
-/// Rounded into a volume on `onto`, with its value range.
-fn to_volume(onto: &Grid, values: Vec<f32>) -> Volume {
+/// Rounded into a volume on `onto`, with its value range. `values` are in
+/// the stored units of the images they were sampled from, and `rescale`
+/// says what those stand for (the identity for whole units).
+fn to_volume(onto: &Grid, values: Vec<f32>, rescale: Rescale) -> Volume {
     let data: Vec<i16> = values
         .par_iter()
         .map(|v| v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16)
@@ -126,6 +128,7 @@ fn to_volume(onto: &Grid, values: Vec<f32>) -> Volume {
         .fold((i16::MAX, i16::MIN), |(a, b), &v| (a.min(v), b.max(v)));
     Volume {
         data,
+        rescale,
         dims: onto.dims,
         spacing: onto.spacing,
         origin: onto.origin,
@@ -144,6 +147,7 @@ pub fn resample(src: &Volume, onto: &Grid, pull: impl Fn(Vec3) -> Vec3 + Sync) -
     to_volume(
         onto,
         fill(onto, |p| sample(src, pull(p)).unwrap_or(fill_value)),
+        src.rescale,
     )
 }
 
@@ -463,6 +467,22 @@ impl<'a> Sampler<'a> {
         })
     }
 
+    /// What the numbers [`Sampler::value`] gives stand for: the states'
+    /// own stored units for their images and the blend of them, the same
+    /// step with no offset for their difference, whole numbers for the
+    /// Jacobian (x 1000).
+    pub fn rescale(&self) -> Rescale {
+        let r = self.a_img.rescale;
+        match self.show {
+            Show::StartForward | Show::EndBackward | Show::CrossFade => r,
+            Show::Difference => Rescale {
+                slope: r.slope,
+                intercept: 0.0,
+            },
+            Show::Jacobian => Rescale::IDENTITY,
+        }
+    }
+
     /// The value at the patient point `y` of the frame's time.
     #[inline]
     pub fn value(&self, y: Vec3) -> f32 {
@@ -504,7 +524,7 @@ pub fn render(
 ) -> Result<Volume> {
     let sampler = Sampler::new(model, states, frame, show)?;
     let values = fill(onto, |y| sampler.value(y));
-    let mut vol = to_volume(onto, values);
+    let mut vol = to_volume(onto, values, sampler.rescale());
     vol.frame_of_reference_uid = model.grid.frame_of_reference_uid.clone();
     Ok(vol)
 }
