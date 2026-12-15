@@ -386,6 +386,113 @@ fn the_posture_model_step_reads_the_hinge_of_the_articulated_phantom() {
         ..Posture::default()
     });
     assert_eq!(bad.param_problems().len(), 1);
+
+    // The same pair as a sample for a posture template, the anchor left
+    // empty (auto: the larger bone, which both scans see whole).
+    let pair = |wf: &mut Workflow, op: Op| {
+        let a = wf.add(load(&a_dir), "Lying", [0.0, 0.0]);
+        let b = wf.add(load(&b_dir), "Flexed", [0.0, 300.0]);
+        let ia = wf.add(Op::SelectImage(SelectImage::default()), "", [250.0, 0.0]);
+        let ib = wf.add(Op::SelectImage(SelectImage::default()), "", [250.0, 300.0]);
+        let step = wf.add(op, "", [500.0, 150.0]);
+        wf.link(a, 0, ia, 0);
+        wf.link(b, 0, ib, 0);
+        wf.link(ia, 0, step, 0);
+        wf.link(ib, 0, step, 1);
+    };
+    let mut ws = Workflow::new("posture sample");
+    pair(
+        &mut ws,
+        Op::PostureSample(PostureSample {
+            model: Posture {
+                anchor: String::new(),
+                ..Posture::default()
+            },
+            label: "case-{input}".into(),
+            ..PostureSample::default()
+        }),
+    );
+    assert!(ws.check().ok(), "{:?}", ws.check().errors);
+    let ws = Workflow::from_json(&ws.to_json()).expect("reads back");
+    let out = run(&ws, &options(&dir, &ws));
+    assert!(out.ok(), "{:?}", out.error);
+    let rep = out
+        .reports
+        .iter()
+        .find(|r| r.title.starts_with("Posture sample"))
+        .expect("a report");
+    let held = |k: &str| {
+        rep.tables[0]
+            .rows
+            .iter()
+            .find(|r| r[0] == k)
+            .map(|r| r[1].clone())
+            .unwrap_or_else(|| panic!("{k}: {:?}", rep.tables[0].rows))
+    };
+    assert_eq!(held("Bones"), "2");
+    assert!(held("Label").starts_with("case-"), "{}", held("Label"));
+    let model = rep.tables.last().unwrap();
+    assert!(
+        model
+            .rows
+            .iter()
+            .any(|r| r[0] == "Anchor" && r[1].starts_with("BONE_")),
+        "auto chose a bone: {:?}",
+        model.rows
+    );
+    let file = PathBuf::from(held("File"));
+    let sample = rust_dicom_station::posture::template::Sample::read(&file).expect("sample.json");
+
+    // A template of three such samples moves the first scan as they moved,
+    // checked against the second scan, the predicted image written.
+    let cohort: Vec<_> = (1..=3)
+        .map(|i| {
+            let mut s = sample.clone();
+            s.label = format!("case-{i}");
+            s
+        })
+        .collect();
+    let tfile = dir.join("cohort.rdsposture-template");
+    rust_dicom_station::posture::template::Template::new(cohort)
+        .write(&tfile)
+        .expect("the template is written");
+    let mut wp = Workflow::new("predict");
+    pair(
+        &mut wp,
+        Op::PredictPosture(PredictPosture {
+            template: tfile.to_string_lossy().into_owned(),
+            folder: "predicted/{input}".into(),
+            ..PredictPosture::default()
+        }),
+    );
+    assert!(wp.check().ok(), "{:?}", wp.check().errors);
+    let out = run(&wp, &options(&dir, &wp));
+    assert!(out.ok(), "{:?}", out.error);
+    let rep = out
+        .reports
+        .iter()
+        .find(|r| r.title.starts_with("Predict posture"))
+        .expect("a report");
+    let lower = rep.tables[0]
+        .rows
+        .iter()
+        .find(|r| r[0] == "BONE_LOWER")
+        .unwrap_or_else(|| panic!("{:?}", rep.tables[0].rows));
+    let angle: f64 = lower[1].parse().unwrap();
+    assert!((angle - params.angle_deg).abs() < 3.0, "{angle} deg");
+    let check = rep.tables.last().unwrap();
+    assert!(check.title.starts_with("Check"), "{}", check.title);
+    let bones = &check.rows[0];
+    let (dice, still): (f64, f64) = (bones[2].parse().unwrap(), bones[3].parse().unwrap());
+    assert!(dice > still, "{bones:?}");
+    assert!(
+        rep.notes.iter().any(|n| n.contains("predicted image")),
+        "{:?}",
+        rep.notes
+    );
+    // A step with no template says so before it runs.
+    let bad = Op::PredictPosture(PredictPosture::default());
+    assert_eq!(bad.param_problems().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

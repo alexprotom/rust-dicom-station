@@ -205,6 +205,11 @@ pub fn register_2d3d(core: &mut Core, a: Register2d3dArgs, p: &Progress) -> Resu
     }
     let ds = core.session.dataset(&a.dataset)?;
     let idx = core.session.series_index(ds, a.series)?;
+    super::session::require_hounsfield(
+        ds,
+        idx,
+        "the DRRs turn HU into attenuation, and the threshold is in HU",
+    )?;
     let volume = core.session.volume(&a.dataset, idx, p)?;
     let ds = core.session.dataset(&a.dataset)?;
     // The study as the run sees it: the chosen series as the volume.

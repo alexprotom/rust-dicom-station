@@ -355,3 +355,48 @@ fn an_unsigned_pet_past_32767_keeps_its_stored_values() {
     assert_eq!((s.unit(), s.window_kind().as_str()), ("", "PT"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A proton CT's RSP against an x-ray CT's read through the HU to RSP table
+/// (`rsp::difference`), written as a derived series of the proton CT: it
+/// reads back in RSP, every voxel the difference to the stored thousandth,
+/// its mean through the table's own numbers.
+#[test]
+fn an_rsp_difference_is_written_and_read_back_in_rsp() {
+    use rust_dicom_station::rsp;
+    use rust_dicom_station::sct::eval::Hlut;
+    use rust_dicom_station::volume::Rescale;
+    let pct = common::rsp_volume();
+    // An x-ray CT of the same patient on the same grid: water, fat and bone.
+    let mut ct = pct.clone();
+    ct.rescale = Rescale::IDENTITY;
+    ct.data = (0..pct.data.len())
+        .map(|n| [0i16, -120, 1000][n % 3])
+        .collect();
+    ct.min_value = -120;
+    ct.max_value = 1000;
+    let h = Hlut::default();
+    let d = rsp::difference(&pct, "RSP", &ct, "HU", None, &h).expect("two CTs");
+    assert_eq!(d.covered, pct.data.len());
+    let mut sum = 0.0;
+    let triples = pct.data.iter().zip(&ct.data).zip(&d.volume.data);
+    for (n, ((&p, &c), &stored)) in triples.enumerate() {
+        let want = f64::from(p) * 0.001 - h.rsp(f64::from(c));
+        sum += want;
+        let got = d.volume.rescale.value(f64::from(stored));
+        assert!(
+            (got - want).abs() <= 0.0005 + 1e-12,
+            "voxel {n}: {got} for {want}"
+        );
+    }
+    assert!((d.mean - sum / pct.data.len() as f64).abs() < 1e-9);
+
+    let dir = common::derived_series(&common::target_dir("test_data_rsp_diff"), &d.volume, "RSP");
+    let st = loader::load_directory(&dir, &Progress::default()).expect("loads");
+    let s = &st.series[st.active_series];
+    assert_eq!(s.unit(), "RSP");
+    assert_eq!(st.volume.rescale, d.volume.rescale);
+    assert_eq!(st.volume.data, d.volume.data, "every stored value kept");
+    let (lo, hi) = st.volume.value_range();
+    assert!(lo < -1.0 && hi > 1.0, "{lo} .. {hi}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

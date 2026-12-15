@@ -216,6 +216,19 @@ fn exercise(policy: PhiPolicy, tag: &str) {
                "analysis_mm": 4.0, "write": true}),
     )
     .unwrap();
+    // The anatomical angles of a dataset's bones (none here: no pelvis,
+    // spine or femur), every way: numbers and bone names only, and an
+    // unknown handle's error says nothing of the patient.
+    let ang = call(
+        c,
+        l,
+        "measure_posture_angles",
+        json!({"datasets": ["ds1", "ds1"], "detail": "full"}),
+    )
+    .unwrap();
+    assert_eq!(ang["states"][1]["dataset"], "ds1", "{ang}");
+    assert!(ang["parameters"].as_array().unwrap().is_empty(), "{ang}");
+    let _ = call(c, l, "measure_posture_angles", json!({"datasets": ["ds9"]}));
     // Its sample (the anchor its one body, the phantom's structures its
     // organs), a template of it under the station's templates folder, the
     // list, and a prediction that has no joint to walk: names, labels and
@@ -262,6 +275,63 @@ fn exercise(policy: PhiPolicy, tag: &str) {
         "predict_posture",
         json!({"dataset": "ds1", "template": "nowhere"}),
     );
+    // The kept model: its tables, a frame written, points, another image
+    // carried (the dataset itself, in the scanner's frame) and written,
+    // pictures of the dataset and of the model saved into the output
+    // folder, and the error paths; then let go.
+    call(
+        c,
+        l,
+        "posture_tables",
+        json!({"posture": "posture1", "structures": ["TARGET", "BODY"], "detail": "full"}),
+    )
+    .unwrap();
+    call(
+        c,
+        l,
+        "posture_frame",
+        json!({"posture": "posture1", "t": 0.5, "write": true}),
+    )
+    .unwrap();
+    call(
+        c,
+        l,
+        "posture_sample",
+        json!({"posture": "posture1", "points": [[0.0, 0.0, 0.0]], "t": 1.0,
+               "state_coordinates": true}),
+    )
+    .unwrap();
+    call(
+        c,
+        l,
+        "posture_carry",
+        json!({"posture": "posture1", "dataset": "ds1", "align": "scanner", "write": true}),
+    )
+    .unwrap();
+    for args in [
+        json!({"dataset": "ds1", "contours": ["*"], "save": true}),
+        json!({"dataset": "ds1", "series": 2, "plane": "sagittal", "centre_on": "TARGET"}),
+        json!({"posture": "posture1", "t": 0.5, "contours": ["*"], "plane": "coronal",
+               "save": true}),
+        json!({"posture": "posture1", "show": "carried"}),
+    ] {
+        let v = call(c, l, "render_view", args).unwrap();
+        assert!(v["png_base64"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+    }
+    for (tool, args) in [
+        ("render_view", json!({"dataset": "ds9"})),
+        ("render_view", json!({"posture": "posture9", "t": 0.5})),
+        ("render_view", json!({"dataset": "ds1", "contours": [NAME]})),
+        ("posture_frame", json!({"posture": "posture1", "t": 9.0})),
+        (
+            "posture_carry",
+            json!({"posture": "posture1", "dataset": "ds1", "registration": "reg9"}),
+        ),
+        ("posture_tables", json!({"posture": "posture9"})),
+    ] {
+        let _ = call(c, l, tool, args);
+    }
+    call(c, l, "close_posture", json!({"posture": "posture1"})).unwrap();
     let dvh = call(
         c,
         l,

@@ -393,7 +393,10 @@ engines, with the *Results* fold an automatic run leaves to pick from -
 *By relationship* fold, the transfer at the same offset from a reference
 structure - [motion-4d.md](motion-4d.md)), **Structure comparison** (any two
 structures measured against each other), **Structure details** (one row
-per structure, with a Dice column against a reference of your choice) and
+per structure, with a Dice column against a reference of your choice and
+the image's minimum, mean and maximum inside it in the image's own unit -
+HU, or RSP to the thousandth on a proton CT, so the mean RSP of each
+structure) and
 **Structure motion** (the 4D motion analysis and its finished runs -
 [motion-4d.md](motion-4d.md)). **Doses**: **Dose and plan display** (how the
 displayed dose grid is drawn - colorwash, isodose lines or both, opacity,

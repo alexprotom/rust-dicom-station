@@ -554,6 +554,8 @@ pub fn absolute_outputs(wf: &Workflow) -> Vec<String> {
             Op::Register2d3d(p) => &p.folder,
             Op::SynthesizeCt(p) => &p.folder,
             Op::EvaluateSct(p) => &p.folder,
+            Op::PredictPosture(p) => &p.folder,
+            Op::PostureSample(p) => &p.folder,
             _ => continue,
         };
         if std::path::Path::new(folder.trim()).is_absolute() {

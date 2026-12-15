@@ -41,7 +41,9 @@
 //! shows it) read along the ray from the centroid back towards the source,
 //! through an HU to relative stopping power table
 //! ([`crate::sct::eval::Hlut`], the same generic curve the synthetic CT's
-//! WET rows use unless one is given), by the midpoint rule in steps of half
+//! WET rows use unless one is given) - or, for a state whose image is in
+//! relative stopping power already (a proton CT, Rescale Type RSP:
+//! [`Beam::rsp`]), its values as they are - by the midpoint rule in steps of half
 //! the analysis spacing. The beam is fixed in the anchor frame (its gantry
 //! and couch angles read in the first state's patient position): what it
 //! measures is how far the target's depth changes as the patient moves
@@ -61,7 +63,15 @@
 //! sacroiliac joint - read the blend between the two motions, a thin
 //! shearing layer the largest value finds), and
 //! each joint - a pair of bodies - as the rotation of the second relative
-//! to the first, split about the patient axes ([`super::se3::patient_axis_angles`]).
+//! to the first, split about the patient axes ([`super::se3::patient_axis_angles`])
+//! and again about the first bone's own anatomical axes at the first state
+//! ([`super::anatomy::joint_angles`]).
+//!
+//! **Anatomy** ([`super::anatomy`]): the posture parameters - pelvic tilt,
+//! sacral slope, lumbar lordosis, thoracic kyphosis, each hip's flexion,
+//! abduction and rotation - per state from its own contours in its own
+//! scanner's axes, their change, and along the path; and how each bone's
+//! frame was found.
 //!
 //! **Model**: mode, anchor, bodies, lattice, the checks - inverse
 //! consistency (`Phi_t^-1 o Phi_t`, maximum and 95th percentile of what is
@@ -139,6 +149,10 @@ pub struct Beam {
     /// How it was given ("gantry 90, couch 0 (HFS)").
     pub label: String,
     pub hlut: Hlut,
+    /// Per state: its image is in relative stopping power already (a
+    /// proton CT whose Rescale Type is RSP), so its values are integrated
+    /// as they are and the table is not used. Empty: every state in HU.
+    pub rsp: Vec<bool>,
 }
 
 impl Beam {
@@ -164,6 +178,7 @@ impl Beam {
                 pos.map_or("HFS assumed", |p| p.code())
             ),
             hlut: Hlut::default(),
+            rsp: Vec::new(),
         }
     }
 }
@@ -319,6 +334,13 @@ pub struct JointRow {
     /// Per time sample: the second's rotation relative to the first, about
     /// RL, AP, SI, degrees.
     pub at: Vec<[f64; 3]>,
+    /// Per time sample: the same turn read in the first bone's anatomical
+    /// frame at the first state, about its own x, y, z, degrees
+    /// ([`super::anatomy::joint_angles`]); empty without a frame.
+    pub at_anatomical: Vec<[f64; 3]>,
+    /// How the first bone's frame was found
+    /// ([`super::anatomy::Kind::method`]).
+    pub frame: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -364,6 +386,9 @@ pub struct Tables {
     pub bodies: Vec<BodyRow>,
     pub joints: Vec<JointRow>,
     pub model: ModelBlock,
+    /// The anatomical posture parameters ([`super::anatomy`]): per state
+    /// and along the path; `None` when nothing was measured.
+    pub anatomy: Option<super::anatomy::AnatomyTable>,
 }
 
 /// The value of a sampled column at time `t`: linear between the two
@@ -561,7 +586,7 @@ pub struct Verdict {
 }
 
 /// Points of a mask on `grid`: every n-th set voxel, at most `max`.
-fn mask_points(mask: &BoxedMask, grid: &Grid, max: usize) -> Vec<Vec3> {
+pub(crate) fn mask_points(mask: &BoxedMask, grid: &Grid, max: usize) -> Vec<Vec3> {
     let step = mask.count().div_ceil(max.max(1)).max(1);
     let mut out = Vec::with_capacity(mask.count() / step + 1);
     let mut i = 0usize;
@@ -675,7 +700,7 @@ pub fn wepl_at(
     let (Some(a), Some(b)) = (vols.get(i), vols.get(i + 1)) else {
         return f64::NAN;
     };
-    let s = fr.s as f32;
+    let s = fr.s;
     let step = (0.5 * grid.spacing.iter().cloned().fold(f64::INFINITY, f64::min)).max(0.25);
     let reach: f64 = (0..3)
         .map(|k| (grid.dims[k] as f64 * grid.spacing[k]).powi(2))
@@ -694,16 +719,27 @@ pub fn wepl_at(
         if !in_box(grid, x) {
             break;
         }
-        let hu = match (
+        // Each state's value through its own map (an RSP image's stored
+        // integers are thousandths), then its stopping power: as it is for
+        // an RSP image, through the table for HU.
+        let rsp_of = |k: usize, vol: &Volume, raw: f32| -> f64 {
+            let v = vol.rescale.value(raw as f64);
+            if beam.rsp.get(k).copied().unwrap_or(false) {
+                v.max(0.0)
+            } else {
+                beam.hlut.rsp(v)
+            }
+        };
+        let rsp = match (
             super::apply::sample(a, fr.to_prev.map(x)),
             super::apply::sample(b, fr.to_next.map(x)),
         ) {
-            (Some(p), Some(q)) => (1.0 - s) * p + s * q,
-            (Some(p), None) => p,
-            (None, Some(q)) => q,
-            (None, None) => -1000.0,
+            (Some(p), Some(q)) => (1.0 - s) * rsp_of(i, a, p) + s * rsp_of(i + 1, b, q),
+            (Some(p), None) => rsp_of(i, a, p),
+            (None, Some(q)) => rsp_of(i + 1, b, q),
+            (None, None) => beam.hlut.rsp(-1000.0),
         };
-        acc += beam.hlut.rsp(hu as f64) * step;
+        acc += rsp * step;
         l += step;
     }
     acc
@@ -964,27 +1000,61 @@ pub fn tables(model: &PostureModel, inp: &Inputs, p: &crate::progress::Progress)
         });
         poses.push((name.clone(), pose));
     }
+    // ---- the bones' anatomical frames at the first state ----
+    p.report(0.8, "Anatomical frames");
+    let names: Vec<String> = inp.structures.iter().map(|s| s.name.clone()).collect();
+    let masks0: Vec<&BoxedMask> = inp.structures.iter().map(|s| &s.masks[0]).collect();
+    // A vertebra or sacrum a scan cuts has no endplate to read.
+    let cuts: Vec<Vec<bool>> = (0..model.states.len())
+        .map(|k| {
+            inp.structures
+                .iter()
+                .map(|s| match inp.coverage.get(k) {
+                    Some(c) => reaches_edge(&s.masks[k], c, grid.dims),
+                    None => false,
+                })
+                .collect()
+        })
+        .collect();
+    let first_frames =
+        super::anatomy::frames_with(&names, &masks0, grid, &Rigid::IDENTITY, &cuts[0]);
     let joints = inp
         .joints
         .iter()
         .filter_map(|(label, a, b)| {
             let pa = &poses.iter().find(|(n, _)| n == a)?.1;
             let pb = &poses.iter().find(|(n, _)| n == b)?.1;
+            let rels: Vec<se3::M3> = pa
+                .iter()
+                .zip(pb)
+                .map(|(ga, gb)| se3::mat_mul(&se3::transpose(&ga.r), &gb.r))
+                .collect();
+            let fa = first_frames.iter().find(|f| &f.name == a);
             Some(JointRow {
                 name: label.clone(),
                 first: a.clone(),
                 second: b.clone(),
-                at: pa
-                    .iter()
-                    .zip(pb)
-                    .map(|(ga, gb)| {
-                        let rel = se3::mat_mul(&se3::transpose(&ga.r), &gb.r);
-                        se3::patient_axis_angles(&rel)
-                    })
-                    .collect(),
+                at: rels.iter().map(se3::patient_axis_angles).collect(),
+                at_anatomical: fa.map_or_else(Vec::new, |f| {
+                    rels.iter()
+                        .map(|r| super::anatomy::joint_angles(&f.axes, r))
+                        .collect()
+                }),
+                frame: fa.map_or_else(String::new, |f| f.kind.method().to_string()),
             })
         })
         .collect();
+    let anatomy = super::anatomy::table(
+        model,
+        grid,
+        inp.structures,
+        &times,
+        &frames,
+        &poses,
+        &first_frames,
+        &cuts,
+    );
+    let anatomy = (!anatomy.frames.is_empty()).then_some(anatomy);
 
     // ---- states ----
     p.report(0.85, "The states");
@@ -1160,12 +1230,13 @@ pub fn tables(model: &PostureModel, inp: &Inputs, p: &crate::progress::Progress)
         bodies,
         joints,
         model: model_block,
+        anatomy,
     }
 }
 
 /// Does `mask` reach the edge of `coverage` (a set voxel with a neighbour
 /// the scan does not cover, or on the grid's face)?
-fn reaches_edge(mask: &BoxedMask, coverage: &BoxedMask, dims: [usize; 3]) -> bool {
+pub(crate) fn reaches_edge(mask: &BoxedMask, coverage: &BoxedMask, dims: [usize; 3]) -> bool {
     let mut cut = false;
     mask.for_each_set(|i, j, k| {
         if cut {
@@ -1424,6 +1495,44 @@ impl Tables {
                     cells.extend(j.at.iter().map(|v| n(v[a], 2)));
                     w.row(cells.iter().map(String::as_str));
                 }
+                // The same turn in the first bone's own frame.
+                if !j.at_anatomical.is_empty() {
+                    for (a, axis) in ["own x", "own y", "own z"].iter().enumerate() {
+                        let mut cells = vec![
+                            format!("{} ({} -> {})", j.name, j.first, j.second),
+                            format!("{axis} ({})", j.frame),
+                        ];
+                        cells.extend(j.at_anatomical.iter().map(|v| n(v[a], 2)));
+                        w.row(cells.iter().map(String::as_str));
+                    }
+                }
+            }
+        }
+        if let Some(a) = &self.anatomy {
+            w.blank();
+            w.row(["Anatomical posture parameters (deg; each state in its own scanner's axes)"]);
+            let mut head = vec!["Parameter".to_string()];
+            head.extend(self.states.iter().map(|s| s.label.clone()));
+            head.push("Change first to last".into());
+            head.extend(time_cells.iter().map(|c| format!("path {c}")));
+            w.row(head.iter().map(String::as_str));
+            for r in &a.rows {
+                let mut cells = vec![r.param.label()];
+                cells.extend(r.per_state.iter().map(|v| opt(*v, 2)));
+                cells.push(opt(r.whole_change(), 2));
+                cells.extend(r.at.iter().map(|v| {
+                    if v.is_finite() {
+                        n(*v, 2)
+                    } else {
+                        String::new()
+                    }
+                }));
+                w.row(cells.iter().map(String::as_str));
+            }
+            w.blank();
+            w.row(["Bone", "Frame", "Note"]);
+            for f in &a.frames {
+                w.row([f.name.as_str(), f.method, f.note.unwrap_or("")]);
             }
         }
         w.blank();

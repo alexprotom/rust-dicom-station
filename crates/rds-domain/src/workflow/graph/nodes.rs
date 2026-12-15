@@ -106,6 +106,8 @@ pub(super) fn run_node(
             images.extend(one(2));
             posture::posture(ctx, node, &images, p_, p)
         }
+        Op::PredictPosture(p_) => posture::predict(ctx, node, need(0)?, one(1), p_, p),
+        Op::PostureSample(p_) => posture::sample(ctx, node, need(0)?, need(1)?, p_, p),
     }
 }
 
@@ -198,6 +200,14 @@ pub(super) fn source_signature(opts: &RunOptions, node: &Node) -> Option<u64> {
         Op::LoadFromArchive(p) => {
             let dir = more::archive_study_dir(p).ok()?;
             Some(folder_signature(&dir))
+        }
+        // The template is read when the step runs.
+        Op::PredictPosture(p) => {
+            let path = posture::template_file(&p.template).ok()?;
+            let bytes = std::fs::read(path).unwrap_or_default();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut h);
+            Some(h.finish())
         }
         // The protocol file is read when the step runs.
         Op::Dvh(p) if !p.protocol_file.trim().is_empty() => {

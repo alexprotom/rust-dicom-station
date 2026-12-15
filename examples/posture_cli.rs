@@ -33,6 +33,20 @@
 //!   (its control lattice), `--residual-reg X` (its bending penalty),
 //!   `--residual-metric msd|mi` override the defaults
 //!   (`workflow::posture::default_residual`);
+//! * `--residual-fit bspline|velocity` - how the residual is fitted
+//!   (`posture::residual`: the velocity directly, by the image and the
+//!   organs, held back only where it would fold); `--velocity-iterations
+//!   N`, `--image-weight X`, `--organ-weight X`, `--outline-weight X`,
+//!   `--fluid STEPS`, `--diffusion STEPS`, `--sliding` tune it (any of them
+//!   picks the velocity), `--follow A,B` names structures that follow and
+//!   do not drive;
+//! * `--cut-faces on|off` - the body fits leave out the faces a field of
+//!   view cuts; `--rib-hinges on|off` - a rib that cannot be fitted on its
+//!   own hangs on its vertebra;
+//! * `--score` - one line for sweeps: the smallest Jacobian, the folded
+//!   share, the inverse consistency (95th percentile), the bones', organs'
+//!   and viscera's check Dice, and the first image carried to the end
+//!   against the end scan (MAE, all and soft tissue, beside no motion);
 //! * `--posture P1,P2,...` - a posture parameter per state;
 //! * `--joint NAME:FIRST:SECOND` - a joint to report (repeatable);
 //! * `--out DIR` - write `tables.csv`, `model.rdsposture`, the deformation
@@ -63,6 +77,12 @@
 //!   planes; `--carry-into SPEC` names another series of the same
 //!   geometry as the last state's (the scan the cohort copy was made from)
 //!   whose patient, study and frame it is written into instead;
+//!   `--soft-tissue NAMES|default` lays the carried image's own contours
+//!   of these structures (`default`: bladder, rectum, prostate; any
+//!   spelling, `urinary_bladder` is `Bladder`) onto the last scan's after
+//!   the bones, by a registration by structures with a B-spline stage
+//!   (`workflow::posture_mr::refine_soft_tissue`), before it is written:
+//!   the carried image's structure set comes with it (`--carry DIR::RS`);
 //! * `--wepl GANTRY[,COUCH]` - the WEPL to each structure's centroid along
 //!   a beam at these IEC 61217 angles (degrees, in the first state's
 //!   patient position): first, last and its change;
@@ -87,12 +107,27 @@
 //!   `upright (predicted)`);
 //! * `--loo TEMPLATE` - the summary and the leave-one-out of a template:
 //!   each patient's bones predicted from the others' joints against its own
-//!   fitted motions, and its organs with the others' offsets;
+//!   fitted motions, and its organs with the others' offsets, and its root's
+//!   orientation in the second scanner; `--frames` reads the
+//!   relations in the bones' anatomical frames instead of the first
+//!   state's patient axes (to compare), `--scale KEY=VALUE` scales them by a
+//!   posture parameter (`hip_flexion_l=60`, `posture=45`);
 //! * `--template FILE` with one state - the second state predicted from the
 //!   template instead of fitted to a scan (`workflow::posture::predict`);
-//!   `--no-organs` leaves the organs' offsets out. The tables, `--gif`,
+//!   `--no-organs` leaves the organs' offsets out. The scan's structures
+//!   are read as the template's names first
+//!   (`workflow::posture_mr::predict_named`: `hip_left` is `Bone_Pelvic_L`,
+//!   `vertebrae_L5` is `VB_L5`), so the state can be an MR with the bones
+//!   TotalSegmentator MR (`total_mr` and `vertebrae_mr`) found on it, or
+//!   `MR_DIR::RS` with the structure set TotalSegmentator made on its
+//!   synthetic CT (same grid and frame); the image predicted is then the
+//!   MR's own. The tables, `--gif`,
 //!   `--frames` and `--export 1` (the predicted image as DICOM) work as for
 //!   a pair. `--leave-out LABEL` drops that patient's sample first;
+//!   `--scanner-frame` lays the predicted state in the second scanner (the
+//!   root turned as the cohort's stands there), `--scale KEY=VALUE` scales
+//!   the template by a posture parameter, `--frames` as above (these
+//!   three read the scan's names as they are);
 //! * `--template FILE` with two states - the second predicted from the
 //!   first and checked against the real second scan, laid on the first by
 //!   the root bone (`workflow::posture::check_prediction`): per structure
@@ -113,6 +148,7 @@ use rust_dicom_station::registration::dvf::{self, FieldStyle};
 use rust_dicom_station::simulate::{generate_transformed_study, SimParams};
 use rust_dicom_station::volume::{ViewPlane, Volume};
 use rust_dicom_station::workflow::posture::{self as wp, Bodies, PostureRequest, StateInput};
+use rust_dicom_station::workflow::posture_mr as wp_mr;
 
 /// Live steps of the three central planes, timed on the CPU and on the
 /// GPU, and the largest difference between the two.
@@ -194,7 +230,18 @@ fn bench_slices(
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    const VALUED: [&str; 38] = [
+    const VALUED: [&str; 50] = [
+        "--fluid",
+        "--diffusion",
+        "--scale",
+        "--residual-fit",
+        "--velocity-iterations",
+        "--image-weight",
+        "--organ-weight",
+        "--outline-weight",
+        "--follow",
+        "--cut-faces",
+        "--rib-hinges",
         "--label",
         "--from",
         "--to",
@@ -209,6 +256,7 @@ fn main() -> Result<()> {
         "--residual-metric",
         "--carry",
         "--carry-align",
+        "--soft-tissue",
         "--wepl",
         "--gif",
         "--gif-view",
@@ -266,6 +314,18 @@ fn main() -> Result<()> {
         k += 1;
     }
 
+    let scale = opt("--scale")
+        .map(|v| -> Result<(String, f64)> {
+            let (k, x) = v
+                .split_once('=')
+                .ok_or_else(|| anyhow!("--scale KEY=VALUE (got {v})"))?;
+            Ok((k.trim().to_string(), x.trim().parse::<f64>()?))
+        })
+        .transpose()?;
+    let stats = template::StatsOptions {
+        frames: has("--frames"),
+        scale: scale.clone(),
+    };
     // ---- a cohort: templates from samples, and their leave-one-out ----
     if let Some(out) = opt("--make-template") {
         let mut samples = Vec::new();
@@ -281,11 +341,11 @@ fn main() -> Result<()> {
         );
         t.write(Path::new(&out))?;
         println!("template of {} patients written to {out}", t.samples.len());
-        print_template(&t);
+        print_template(&t, &stats);
         return Ok(());
     }
     if let Some(f) = opt("--loo") {
-        print_template(&template::Template::read(Path::new(&f))?);
+        print_template(&template::Template::read(Path::new(&f))?, &stats);
         return Ok(());
     }
     let mut tmpl = opt("--template")
@@ -425,6 +485,7 @@ fn main() -> Result<()> {
         sample: opt("--out").is_some() && studies.len() == 2,
         ..PostureRequest::default()
     };
+    let req = fit_options(req, &opt, &has)?;
 
     // ---- the build, with its progress on standard error ----
     let p = Arc::new(Progress::default());
@@ -447,6 +508,26 @@ fn main() -> Result<()> {
     };
     let t0 = std::time::Instant::now();
     let built = match &tmpl {
+        // One scan, its structures named its own way (an MR's from
+        // TotalSegmentator MR or from TotalSegmentator on its synthetic CT):
+        // read as the template's names first.
+        Some(t) if has("--scanner-frame") || scale.is_some() || has("--frames") => {
+            let opts = wp::PredictOptions {
+                organs: !has("--no-organs"),
+                frames: has("--frames"),
+                scale: scale.clone(),
+                scanner_frame: has("--scanner-frame"),
+            };
+            wp::predict_with(&states[0], t, &req, &opts, &p)
+        }
+        Some(t) if states.len() == 1 => {
+            wp_mr::predict_named(&states[0], t, &req, !has("--no-organs"), &p).map(|(o, names)| {
+                if !names.renames.is_empty() {
+                    println!("read as the template's: {}", names.line());
+                }
+                o
+            })
+        }
         Some(t) => wp::predict(&states[0], t, &req, !has("--no-organs"), &p),
         None => wp::build(&states, &req, &p),
     };
@@ -485,10 +566,36 @@ fn main() -> Result<()> {
     }
     for j in &t.joints {
         let e = j.at.last().copied().unwrap_or_default();
-        println!(
+        print!(
             "joint {}: RL {:.2}  AP {:.2}  SI {:.2} deg",
             j.name, e[0], e[1], e[2]
         );
+        match j.at_anatomical.last() {
+            Some(a) => println!(
+                "; in {}'s frame x {:.2}  y {:.2}  z {:.2}",
+                j.first, a[0], a[1], a[2]
+            ),
+            None => println!(),
+        }
+    }
+    if let Some(a) = &t.anatomy {
+        println!("anatomy (deg, each state in its own scanner's axes; path at the end):");
+        for r in &a.rows {
+            let cells: Vec<String> = r
+                .per_state
+                .iter()
+                .map(|v| v.map_or("-".into(), |x| format!("{x:7.1}")))
+                .collect();
+            println!(
+                "  {:<26} {}   change {}   path {}",
+                r.param.label(),
+                cells.join(" "),
+                r.whole_change().map_or("-".into(), |x| format!("{x:+.1}")),
+                r.at.last()
+                    .filter(|x| x.is_finite())
+                    .map_or("-".into(), |x| format!("{x:.1}"))
+            );
+        }
     }
     println!(
         "{:<20} {:>10} {:>10} {:>9} {:>9}",
@@ -539,6 +646,9 @@ fn main() -> Result<()> {
     }
     if has("--folds") {
         print_folds(&o);
+    }
+    if has("--score") {
+        print_score(&o);
     }
     // ---- a prediction against the scan it stands for ----
     let checked = match (&tmpl, states.len()) {
@@ -781,12 +891,44 @@ fn main() -> Result<()> {
             None => own,
         };
         let label = &o.model.states[k].label;
-        let vol = wp::carry_to_state(
+        // After the bones, the carried image's soft tissue onto the last
+        // scan's contours of it.
+        let soft = match opt("--soft-tissue") {
+            Some(_) if wp::is_predicted(&o.model) => {
+                println!("--soft-tissue: a predicted state has no contours to lay it onto");
+                None
+            }
+            Some(list) => {
+                let mut st = wp_mr::SoftTissue::default();
+                if list != "default" {
+                    st.structures = list.split(',').map(|s| s.trim().to_string()).collect();
+                }
+                let fit = wp_mr::refine_soft_tissue(
+                    &o.model,
+                    other,
+                    None,
+                    to_other,
+                    k,
+                    own,
+                    None,
+                    &st,
+                    &Progress::default(),
+                )?;
+                println!("{}", fit.line());
+                if !fit.missing.is_empty() {
+                    println!("  not contoured on both: {}", fit.missing.join(", "));
+                }
+                Some(fit.transform)
+            }
+            None => None,
+        };
+        let vol = wp::carry_to_state_through(
             &o.model,
             &other.volume,
             to_other,
             k,
             &target.volume.frame_of_reference_uid,
+            soft.as_deref(),
         )?;
         let modality = other
             .series
@@ -991,11 +1133,24 @@ fn print_folds(o: &wp::PostureOutcome) {
 }
 
 /// A template's summary and its leave-one-out, as tables.
-fn print_template(t: &template::Template) {
+fn print_template(t: &template::Template, stats: &template::StatsOptions) {
     for l in t.summary() {
         println!("{l}");
     }
-    let loo = template::leave_one_out(t);
+    let framed = t
+        .edges_with(None, stats)
+        .values()
+        .filter(|e| e.in_frame)
+        .count();
+    println!(
+        "relations read in the bones' anatomical frames: {framed}{}",
+        stats
+            .scale
+            .as_ref()
+            .map(|(k, v)| format!("; scaled to {k} = {v}"))
+            .unwrap_or_default()
+    );
+    let loo = template::leave_one_out_with(t, stats);
     let groups = template::GROUPS;
     println!();
     println!(
@@ -1023,8 +1178,12 @@ fn print_template(t: &template::Template) {
             print!(" {:>15}", format!("{e:.1} ({s:.1})"));
         }
         println!(
-            " {:>9}",
-            p.bodies.iter().filter(|b| b.error_mm.is_none()).count()
+            " {:>9}{}",
+            p.bodies.iter().filter(|b| b.error_mm.is_none()).count(),
+            match (p.scanner_deg, p.scanner_still_deg) {
+                (Some(a), Some(b)) => format!("  root in 2nd scanner {a:.1} deg off ({b:.1})"),
+                _ => String::new(),
+            }
         );
     }
     println!();
@@ -1070,4 +1229,186 @@ fn png(vol: &Volume, plane: ViewPlane, window: (f32, f32), path: &Path) -> Resul
     let img = image::GrayImage::from_raw(w as u32, h as u32, px).context("slice to image")?;
     img.save(path)
         .with_context(|| format!("write {}", path.display()))
+}
+
+/// The fit's accuracy options on top of the request: `--residual-fit
+/// bspline|velocity`, `--velocity-iterations N`, `--image-weight X`,
+/// `--organ-weight X`, `--outline-weight X`, `--fluid STEPS`, `--diffusion
+/// STEPS`, `--sliding`, `--follow
+/// A,B,...`, `--cut-faces on|off`, `--rib-hinges on|off`.
+fn fit_options(
+    mut req: PostureRequest,
+    opt: &dyn Fn(&str) -> Option<String>,
+    has: &dyn Fn(&str) -> bool,
+) -> Result<PostureRequest> {
+    use rust_dicom_station::posture::fit::ResidualFit;
+    use rust_dicom_station::posture::residual::VelocityParams;
+    let num = |name: &str| -> Result<Option<f64>> {
+        opt(name)
+            .map(|v| v.parse::<f64>().map_err(|e| anyhow!("{name} {v}: {e}")))
+            .transpose()
+    };
+    let on_off = |name: &str, d: bool| -> Result<bool> {
+        match opt(name).as_deref() {
+            None => Ok(d),
+            Some("on") => Ok(true),
+            Some("off") => Ok(false),
+            Some(v) => bail!("{name} {v}: on or off"),
+        }
+    };
+    let base = match &req.residual_fit {
+        ResidualFit::Velocity(v) => v.clone(),
+        ResidualFit::BSpline => VelocityParams::default(),
+    };
+    let tuned = [
+        "--velocity-iterations",
+        "--image-weight",
+        "--organ-weight",
+        "--outline-weight",
+        "--fluid",
+        "--diffusion",
+    ]
+    .iter()
+    .any(|n| opt(n).is_some())
+        || has("--sliding");
+    req.residual_fit = match opt("--residual-fit").as_deref() {
+        Some("bspline") => ResidualFit::BSpline,
+        Some("velocity") => ResidualFit::Velocity(base),
+        Some(v) => bail!("--residual-fit {v}: bspline or velocity"),
+        None if tuned => ResidualFit::Velocity(base),
+        None => req.residual_fit,
+    };
+    if let ResidualFit::Velocity(v) = &mut req.residual_fit {
+        if let Some(x) = num("--velocity-iterations")? {
+            v.iterations = x.max(1.0) as usize;
+        }
+        if let Some(x) = num("--image-weight")? {
+            v.image_weight = x;
+        }
+        if let Some(x) = num("--organ-weight")? {
+            v.organ_weight = x;
+        }
+        if let Some(x) = num("--outline-weight")? {
+            v.outline_weight = x;
+        }
+        if let Some(x) = num("--fluid")? {
+            v.fluid_steps = x;
+        }
+        if let Some(x) = num("--diffusion")? {
+            v.diffusion_steps = x;
+        }
+        if has("--sliding") {
+            v.sliding = true;
+        }
+    }
+    if let Some(list) = opt("--follow") {
+        req.follow_only = list.split(',').map(|s| s.trim().to_string()).collect();
+    }
+    req.cut_faces = on_off("--cut-faces", req.cut_faces)?;
+    req.rib_hinges = on_off("--rib-hinges", req.rib_hinges)?;
+    Ok(req)
+}
+
+/// `--score`: one line of the model's accuracy, for sweeps - the smallest
+/// Jacobian, the folded fraction, the inverse consistency at the end (95th
+/// percentile), the bones' and the organs' check Dice (organs: not a bone,
+/// not the outline, cut by neither scan, 5 cm3 or more), the viscera's
+/// (liver, kidneys, spleen), and the first image carried to the end against
+/// the end scan in the anchor frame (MAE inside either body where both
+/// scans see, all and soft tissue -200 to 200 HU, beside the image not
+/// moved at all).
+fn print_score(o: &wp::PostureOutcome) {
+    use rust_dicom_station::posture::fit::is_bone;
+    let t = &o.tables;
+    let m = &t.model;
+    let outline = |n: &str| {
+        matches!(
+            n.trim().to_ascii_lowercase().as_str(),
+            "body" | "external" | "skin" | "outline"
+        )
+    };
+    let mean = |v: &[f64]| (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64);
+    let organs: Vec<(&str, f64)> = t
+        .structures
+        .iter()
+        .filter(|s| {
+            !s.used
+                && !is_bone(&s.name)
+                && !outline(&s.name)
+                && !s.cut.iter().any(|&c| c)
+                && s.volume_cm3.iter().cloned().fold(f64::INFINITY, f64::min) >= 5.0
+        })
+        .filter_map(|s| s.check.map(|c| (s.name.as_str(), c.dice)))
+        .collect();
+    let viscera: Vec<f64> = organs
+        .iter()
+        .filter(|(n, _)| {
+            let n = n.to_ascii_lowercase();
+            n.contains("liver") || n.contains("kidney") || n.contains("spleen")
+        })
+        .map(|x| x.1)
+        .collect();
+    let all: Vec<f64> = organs.iter().map(|x| x.1).collect();
+    let f = |x: Option<f64>| x.map_or("-".to_string(), |d| format!("{d:.3}"));
+    // The images in the anchor frame, on the analysis grid.
+    let model = &o.model;
+    let mut image = String::from("mae - / - (still - / -)");
+    if model.states.len() == 2 && o.images.len() == 2 {
+        let g = &model.analysis;
+        let end = model.frame(model.span());
+        let moved = apply::resample(&o.images[0], g, |y| end.to_first.map(y));
+        let still = apply::resample(&o.images[0], g, |y| y);
+        let to1 = model.to_state[1];
+        let real = apply::resample(&o.images[1], g, |y| to1.map(y));
+        let im1 = &o.images[1];
+        let hu = |v: &Volume, i: usize| v.rescale.value(v.data[i] as f64);
+        let [nx, ny, nz] = g.dims;
+        let (mut a, mut b, mut sa, mut st, mut n, mut ns) = (0.0, 0.0, 0.0, 0.0, 0usize, 0usize);
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let y = g.voxel_to_patient(i as f64, j as f64, k as f64);
+                    let c = im1.patient_to_voxel(to1.map(y));
+                    if !(0..3).all(|q| c[q] >= -0.5 && c[q] <= im1.dims[q] as f64 - 0.5) {
+                        continue;
+                    }
+                    let x = (k * ny + j) * nx + i;
+                    let (r, mv, sv) = (hu(&real, x), hu(&moved, x), hu(&still, x));
+                    if r <= -400.0 && mv <= -400.0 && sv <= -400.0 {
+                        continue;
+                    }
+                    a += (mv - r).abs();
+                    b += (sv - r).abs();
+                    n += 1;
+                    if (-200.0..=200.0).contains(&r) {
+                        sa += (mv - r).abs();
+                        st += (sv - r).abs();
+                        ns += 1;
+                    }
+                }
+            }
+        }
+        let d = |x: f64, c: usize| if c > 0 { x / c as f64 } else { f64::NAN };
+        image = format!(
+            "mae {:.1} / {:.1} (still {:.1} / {:.1})",
+            d(a, n),
+            d(sa, ns),
+            d(b, n),
+            d(st, ns)
+        );
+    }
+    println!(
+        "score: jmin {:.3} folded {:.5} inv95 {:.3} bones {} organs {} ({}) viscera {} ({}) {image}",
+        m.jacobian_min,
+        m.folded_fraction,
+        m.inverse_mm[1][1],
+        f(m.check_used_dice),
+        f(mean(&all)),
+        all.len(),
+        f(mean(&viscera)),
+        viscera.len(),
+    );
+    for (name, d) in &organs {
+        println!("score-organ: {name} {d:.3}");
+    }
 }

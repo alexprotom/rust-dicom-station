@@ -5,7 +5,9 @@
 //! reconstructed from the contours, and voxels-based, by counting the voxels
 //! they fill - because the two answer different questions and the
 //! difference is worth seeing; the grey levels inside the structure, which
-//! is how a mis-drawn organ gives itself away; how many slices and points
+//! is how a mis-drawn organ gives itself away - in the image's own unit,
+//! through its Rescale (`crate::rsp::values_in`), so on a proton CT they are
+//! each structure's RSP to the thousandth; how many slices and points
 //! the geometry costs; and whether the structure still matches the recipe
 //! it was derived from.
 //!
@@ -93,38 +95,22 @@ pub(super) struct StatsState {
     pub gen: u64,
     /// Set once, so an unfolded section fills itself without a click.
     pub stale: bool,
+    /// The unit of the image the values were read on (`HU`, `RSP`; empty
+    /// for an MR's numbers) and the decimals one stored step needs, as at
+    /// the last computation.
+    pub unit: String,
+    pub decimals: usize,
 }
 
-/// Voxel count and grey-level statistics of one mask, over its own box.
+/// Voxel count of one mask, and the minimum, mean and maximum of the image
+/// inside it in the image's own unit (through its Rescale: a proton CT's
+/// RSP, not its stored thousandths) when the mask is on its lattice.
 fn measure(mask: &[u8], dims: [usize; 3], vol: Option<&Volume>) -> (usize, Option<[f64; 3]>) {
-    let [nx, ny, nz] = dims;
-    let same = vol.is_some_and(|v| v.dims == dims);
-    let mut count = 0usize;
-    let mut lo = f64::MAX;
-    let mut hi = f64::MIN;
-    let mut sum = 0.0f64;
-    for k in 0..nz {
-        for j in 0..ny {
-            let row = k * nx * ny + j * nx;
-            for i in 0..nx {
-                if mask[row + i] == 0 {
-                    continue;
-                }
-                count += 1;
-                if same {
-                    let v = vol.expect("checked").data[row + i] as f64;
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                    sum += v;
-                }
-            }
-        }
-    }
-    let grey = if same && count > 0 {
-        Some([lo, sum / count as f64, hi])
-    } else {
-        None
-    };
+    let count = mask.iter().filter(|&&m| m != 0).count();
+    let grey = vol
+        .filter(|v| v.dims == dims)
+        .and_then(|v| crate::rsp::values_in(mask, v))
+        .map(|s| [s.min, s.mean, s.max]);
     (count, grey)
 }
 
@@ -227,7 +213,24 @@ impl ViewerApp {
             dice_ref,
             gen: self.all_structures_gen(),
             stale: true,
+            unit: String::new(),
+            decimals: 0,
         }
+    }
+
+    /// The unit of the workspace's displayed image (its Rescale Type, `HU`
+    /// for any other CT, nothing for an MR) and the decimals its values are
+    /// shown with.
+    fn stats_unit(&self, slot: usize) -> (String, usize) {
+        let Some(study) = self.slots[slot].study.as_ref() else {
+            return (String::new(), 0);
+        };
+        let unit = study
+            .series
+            .get(study.active_series)
+            .map(|s| s.unit().to_string())
+            .unwrap_or_default();
+        (unit, study.volume.rescale.decimals())
     }
 
     /// Build the table. Every structure is measured on the lattice it is
@@ -388,14 +391,17 @@ impl ViewerApp {
         rows
     }
 
-    fn stats_csv(rows: &[StatRow]) -> String {
+    /// The table as CSV; the grey values in `unit` (the last column) to at
+    /// least two decimals, more where one stored step needs them.
+    fn stats_csv(rows: &[StatRow], unit: &str, decimals: usize) -> String {
         let mut s = String::from(
             "name,type,format,surface_based_cm3,voxels_based_cm3,voxels,slices,points,\
-             grey_min,grey_mean,grey_max,dice,dice_reference,derived,point_mm\n",
+             grey_min,grey_mean,grey_max,dice,dice_reference,derived,point_mm,grey_unit\n",
         );
+        let places = decimals.max(2);
         for r in rows {
             let g = |i: usize| match r.grey {
-                Some(v) => format!("{:.2}", v[i]),
+                Some(v) => format!("{:.places$}", v[i]),
                 None => String::new(),
             };
             let place = match r.point {
@@ -407,7 +413,7 @@ impl ViewerApp {
                 None => (String::new(), String::new()),
             };
             s.push_str(&format!(
-                "\"{}\",{},{},{},{:.2},{},{},{},{},{},{},{},{},{},{}\n",
+                "\"{}\",{},{},{},{:.2},{},{},{},{},{},{},{},{},{},{},{}\n",
                 r.name.replace('"', "'"),
                 r.roi_type,
                 r.repr,
@@ -425,7 +431,8 @@ impl ViewerApp {
                 dice,
                 dice_ref,
                 r.status.map(|s| s.label()).unwrap_or(""),
-                place
+                place,
+                if r.grey.is_some() { unit } else { "" }
             ));
         }
         s
@@ -509,10 +516,13 @@ impl ViewerApp {
             let dice_ref = self.stats.as_ref().map_or(DiceRef::None, |d| d.dice_ref);
             let rows = self.stats_rows(slot, dice_ref);
             let gen = self.all_structures_gen();
+            let (unit, decimals) = self.stats_unit(slot);
             if let Some(d) = &mut self.stats {
                 d.rows = rows;
                 d.gen = gen;
                 d.stale = false;
+                d.unit = unit;
+                d.decimals = decimals;
             }
         }
         // The other workspaces that hold something, for the same-name
@@ -626,7 +636,14 @@ impl ViewerApp {
                         // The two volumes are two different questions, and
                         // the headings say which is which on hover rather
                         // than leaving a reader to guess why one structure
-                        // has two numbers that disagree.
+                        // has two numbers that disagree. The values are in
+                        // the image's own unit: a proton CT's RSP, an x-ray
+                        // CT's HU, an MR's numbers.
+                        let values = if d.unit.is_empty() {
+                            "Grey (min / mean / max)".to_string()
+                        } else {
+                            format!("{} (min / mean / max)", d.unit)
+                        };
                         for (h, tip) in [
                             ("Structure", "Click a name to select it and centre on it"),
                             ("Type", ""),
@@ -638,7 +655,10 @@ impl ViewerApp {
                             ("Voxels-based", "Volume of the mask on this image's voxels"),
                             ("Slices", "Slices with contours"),
                             ("Points", "Contour points"),
-                            ("Grey (min / mean / max)", ""),
+                            (
+                                values.as_str(),
+                                "The image's values inside the structure, in its unit",
+                            ),
                             ("Dice", ""),
                             ("Derived", ""),
                         ] {
@@ -694,7 +714,13 @@ impl ViewerApp {
                                 "-".into()
                             });
                             ui.label(match r.grey {
-                                Some(g) => format!("{:.0} / {:.0} / {:.0}", g[0], g[1], g[2]),
+                                Some(g) => format!(
+                                    "{:.p$} / {:.p$} / {:.p$}",
+                                    g[0],
+                                    g[1],
+                                    g[2],
+                                    p = d.decimals
+                                ),
                                 None => "-".into(),
                             });
                             match &r.dice {
@@ -745,7 +771,7 @@ impl ViewerApp {
             let csv = self
                 .stats
                 .as_ref()
-                .map(|d| Self::stats_csv(&d.rows))
+                .map(|d| Self::stats_csv(&d.rows, &d.unit, d.decimals))
                 .unwrap_or_default();
             self.ask_save(
                 "Save the structure table",

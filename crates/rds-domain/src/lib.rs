@@ -51,6 +51,7 @@ pub mod registration;
 pub mod render;
 pub mod report;
 pub mod rooms;
+pub mod rsp;
 pub mod rt_surface;
 pub mod rtdose;
 pub mod rtplan;

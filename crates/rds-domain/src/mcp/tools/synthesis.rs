@@ -263,6 +263,16 @@ pub fn evaluate_sct(core: &mut Core, a: EvalArgs, p: &Progress) -> Result<Value>
     if ref_ds == a.dataset && ref_idx == sct_idx {
         bail!("the synthetic CT and the reference are the same series");
     }
+    for (id, idx, which) in [
+        (&a.dataset, sct_idx, "the synthetic CT"),
+        (&ref_ds, ref_idx, "the reference"),
+    ] {
+        super::session::require_hounsfield(
+            core.session.dataset(id)?,
+            idx,
+            &format!("{which}'s errors are by HU class (air, soft tissue, bone) and PSNR over -1024 to 3071 HU"),
+        )?;
+    }
     let root = models_root(core);
     if a.structures {
         refuse_download(

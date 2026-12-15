@@ -1808,6 +1808,131 @@ fn finish_ui(f: &mut form::Form, fin: &mut cat::FinishParams) {
 }
 
 /// The form of one node's parameters.
+/// The *Posture model* step's rows, shared with *Posture sample*.
+fn posture_form(f: &mut form::Form, id: u32, p: &mut cat::Posture) {
+    f.row_tip(
+        "Anchor",
+        "What is held still: auto (empty: the sacrum when every scan sees it whole, else the \
+         middle vertebra, else the largest bone, else the image), a structure on every state, \
+         image (a rigid registration) or scanner (nothing)",
+        |ui| text(ui, &mut p.anchor, "auto", 150.0),
+    );
+    f.row("Mode", |ui| {
+        egui::ComboBox::from_id_salt(("posture_mode", id))
+            .selected_text(crate::posture::Mode::from_key(&p.mode).map_or("?", |m| m.label()))
+            .show_ui(ui, |ui| {
+                for m in crate::posture::Mode::ALL {
+                    if ui
+                        .selectable_label(p.mode == m.key(), m.label())
+                        .on_hover_text(m.hint())
+                        .clicked()
+                    {
+                        p.mode = m.key().to_string();
+                    }
+                }
+            });
+    });
+    f.row_tip(
+        "Rigid",
+        "The rigid bodies, separated by commas; empty: the bones every state has; none: no \
+         bodies",
+        |ui| text(ui, &mut p.bodies, "the bones", 150.0),
+    );
+    f.row("", |ui| {
+        let mut patient = !p.whole_scan;
+        ui.checkbox(&mut patient, "Patient only").on_hover_text(
+            "Each state is its patient only: outside its EXTERNAL structure set to air (the \
+             couch, the chair); off: the scans as they are",
+        );
+        p.whole_scan = !patient;
+    });
+    f.row("", |ui| {
+        ui.checkbox(&mut p.wepl, "WEPL along a beam").on_hover_text(
+            "The water-equivalent path length to each structure's centroid, at these IEC 61217 \
+             angles read in the first state's patient position",
+        );
+    });
+    if p.wepl {
+        f.row("Gantry / couch", |ui| {
+            ui.add(
+                egui::DragValue::new(&mut p.gantry_deg)
+                    .range(-360.0..=360.0)
+                    .suffix(" deg"),
+            )
+            .tip("Gantry angle of the WEPL beam");
+            ui.add(
+                egui::DragValue::new(&mut p.couch_deg)
+                    .range(-360.0..=360.0)
+                    .suffix(" deg"),
+            )
+            .tip("Patient support angle of the WEPL beam");
+        });
+    }
+    f.row("", |ui| {
+        ui.checkbox(&mut p.smooth_chain, "Smooth through the middle state")
+            .on_hover_text(
+                "With three states: every rigid body on a curve through the middle one, its \
+                 velocity continuous there, rather than a constant turn per pair",
+            );
+    });
+    f.row("", |ui| {
+        ui.checkbox(&mut p.residual, "A B-spline residual on top");
+    });
+    if p.residual {
+        f.row_tip(
+            "Residual grid",
+            "The residual's control lattice (30 mm by default)",
+            |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut p.residual_grid_mm)
+                        .range(5.0..=200.0)
+                        .suffix(" mm"),
+                );
+            },
+        );
+        f.row_tip(
+            "Bending",
+            "The residual's bending penalty (1 by default; more is stiffer)",
+            |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut p.residual_reg)
+                        .range(0.0..=100.0)
+                        .speed(0.05),
+                );
+            },
+        );
+        f.row("Measure", |ui| {
+            egui::ComboBox::from_id_salt(("posture_residual_metric", id))
+                .selected_text(match p.residual_metric.trim() {
+                    "msd" => "Mean squares",
+                    "mi" => "Mutual information",
+                    _ => "?",
+                })
+                .show_ui(ui, |ui| {
+                    for (k, l) in [("mi", "Mutual information"), ("msd", "Mean squares")] {
+                        if ui.selectable_label(p.residual_metric == k, l).clicked() {
+                            p.residual_metric = k.to_string();
+                        }
+                    }
+                });
+        });
+    }
+    f.row("Lattice", |ui| {
+        ui.add(
+            egui::DragValue::new(&mut p.lattice_mm)
+                .range(2.0..=30.0)
+                .suffix(" mm"),
+        );
+    });
+    f.row("Reach", |ui| {
+        ui.add(
+            egui::DragValue::new(&mut p.reach_mm)
+                .range(5.0..=200.0)
+                .suffix(" mm"),
+        );
+    });
+}
+
 fn params_ui(ui: &mut egui::Ui, id: u32, op: &mut Op, actions: &mut Vec<EdAction>) {
     form::form(ui, ("wf_params", id), |f| match op {
         Op::LoadFolder(p) => {
@@ -2754,67 +2879,43 @@ fn params_ui(ui: &mut egui::Ui, id: u32, op: &mut Op, actions: &mut Vec<EdAction
                 |ui| text(ui, &mut p.folder, "sct/{input}", 150.0),
             );
         }
-        Op::Posture(p) => {
+        Op::Posture(p) => posture_form(f, id, p),
+        Op::PostureSample(p) => {
+            posture_form(f, id, &mut p.model);
             f.row_tip(
-                "Anchor",
-                "What is held still: a structure on every state, image (a rigid registration) \
-                 or scanner (nothing)",
-                |ui| text(ui, &mut p.anchor, "image", 150.0),
+                "Label",
+                "The sample's label in the template: a pseudonymised code, never read from the \
+                 files; empty is the case's title ({input})",
+                |ui| text(ui, &mut p.label, "{input}", 150.0),
             );
-            f.row("Mode", |ui| {
-                egui::ComboBox::from_id_salt(("posture_mode", id))
-                    .selected_text(
-                        crate::posture::Mode::from_key(&p.mode).map_or("?", |m| m.label()),
-                    )
-                    .show_ui(ui, |ui| {
-                        for m in crate::posture::Mode::ALL {
-                            if ui
-                                .selectable_label(p.mode == m.key(), m.label())
-                                .on_hover_text(m.hint())
-                                .clicked()
-                            {
-                                p.mode = m.key().to_string();
-                            }
-                        }
-                    });
-            });
             f.row_tip(
-                "Rigid",
-                "The rigid bodies, separated by commas; empty: the bones every state has; none: \
-                 no bodies",
-                |ui| text(ui, &mut p.bodies, "the bones", 150.0),
+                "Folder",
+                "Where sample.json goes: inside the run folder, or an absolute path; {input} is \
+                 the study's title",
+                |ui| text(ui, &mut p.folder, "posture-samples/{input}", 150.0),
+            );
+        }
+        Op::PredictPosture(p) => {
+            f.row_tip(
+                "Template",
+                "A posture template by name (as the posture window lists the station's) or a \
+                 .rdsposture-template file",
+                |ui| text(ui, &mut p.template, "a template's name or file", 170.0),
             );
             f.row("", |ui| {
-                ui.checkbox(&mut p.wepl, "WEPL along a beam").on_hover_text(
-                    "The water-equivalent path length to each structure's centroid, at \
-                         these IEC 61217 angles read in the first state's patient position",
-                );
-            });
-            if p.wepl {
-                f.row("Gantry / couch", |ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut p.gantry_deg)
-                            .range(-360.0..=360.0)
-                            .suffix(" deg"),
-                    )
-                    .tip("Gantry angle of the WEPL beam");
-                    ui.add(
-                        egui::DragValue::new(&mut p.couch_deg)
-                            .range(-360.0..=360.0)
-                            .suffix(" deg"),
-                    )
-                    .tip("Patient support angle of the WEPL beam");
-                });
-            }
-            f.row("", |ui| {
-                ui.checkbox(&mut p.smooth_chain, "Smooth through the middle state")
+                ui.checkbox(&mut p.organs, "Move the organs too")
                     .on_hover_text(
-                        "With three states: every rigid body on a curve through the middle one, \
-                         its velocity continuous there, rather than a constant turn per pair",
+                        "The organs the template has offsets for are moved before the bones carry \
+                     them; off: the bones alone",
                     );
             });
             f.row("", |ui| {
-                ui.checkbox(&mut p.residual, "A B-spline residual on top");
+                let mut patient = !p.whole_scan;
+                ui.checkbox(&mut patient, "Patient only").on_hover_text(
+                    "Outside the scan's EXTERNAL structure set to air (the couch); off: the scan \
+                     as it is",
+                );
+                p.whole_scan = !patient;
             });
             f.row("Lattice", |ui| {
                 ui.add(
@@ -2830,6 +2931,12 @@ fn params_ui(ui: &mut egui::Ui, id: u32, op: &mut Op, actions: &mut Vec<EdAction
                         .suffix(" mm"),
                 );
             });
+            f.row_tip(
+                "Folder",
+                "The predicted image and structures as DICOM: inside the run folder, or an \
+                 absolute path; {input} is the study's title; empty writes nothing",
+                |ui| text(ui, &mut p.folder, "nothing written", 150.0),
+            );
         }
         Op::EvaluateSct(p) => {
             f.row("", |ui| {

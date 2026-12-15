@@ -1001,6 +1001,165 @@ fn the_posture_window_builds_steps_and_plays_the_phantom() {
     assert_all_named(&ui, "the posture window");
 }
 
+/// *Options ▸ Carry an image* in the posture window: the first state's
+/// folder also holds an MR of the same position (every other slice of its
+/// CT, written as MR Image Storage in the scanner's frame). Once the model
+/// is built, the menu lists that MR and not the states' own series, lays it
+/// by the scanner's frame (the plainest way that holds), and *Carry* puts
+/// it on screen: *Show* reads *Carried image*, the window's bar says how it
+/// was laid, *Export* offers it at the slider's time, and *Show* goes back
+/// to the model's own images. Nothing in the window is unnamed. (The export
+/// asks for a folder through the operating system's dialog: not opened.)
+#[test]
+fn the_posture_window_carries_another_image_of_the_first_position() {
+    let _turn = turn();
+    static FOLDERS: OnceLock<[PathBuf; 2]> = OnceLock::new();
+    let [a, b] = FOLDERS
+        .get_or_init(|| {
+            use dicom_core::VR;
+            use dicom_dictionary_std::tags;
+            let dir = common::target_dir("ui-test-posture-carry");
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+            let [a, b] = rust_dicom_station::gen_test_data::generate_articulated(
+                &dir,
+                &rust_dicom_station::gen_test_data::ArticulatedParams::default(),
+                &rust_dicom_station::progress::Progress::default(),
+            )
+            .expect("the phantom is written");
+            // Fewer slices than the CT, so the CT is the series shown.
+            let series = rust_dicom_station::dicom_export::new_uid();
+            let mut cts: Vec<PathBuf> = std::fs::read_dir(&a)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with("CT_"))
+                })
+                .collect();
+            cts.sort();
+            for ct in cts.iter().step_by(2) {
+                let name = ct
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace("CT_", "MR_");
+                rust_dicom_station::dicom_export::copy_patched(
+                    ct,
+                    &a.join(name),
+                    &[
+                        (tags::MODALITY, VR::CS, "MR".into()),
+                        (
+                            tags::SOP_CLASS_UID,
+                            VR::UI,
+                            rust_dicom_station::sop::SOP_MR.into(),
+                        ),
+                        (
+                            tags::SOP_INSTANCE_UID,
+                            VR::UI,
+                            rust_dicom_station::dicom_export::new_uid(),
+                        ),
+                        (tags::SERIES_INSTANCE_UID, VR::UI, series.clone()),
+                        (tags::SERIES_NUMBER, VR::IS, "9".into()),
+                        (tags::SERIES_DESCRIPTION, VR::LO, "T2 phantom".into()),
+                    ],
+                )
+                .expect("the MR slice is written");
+            }
+            [a, b]
+        })
+        .clone();
+    let mut ui = Ui::open(Opts {
+        datasets: [Some(a), Some(b)],
+        ..Opts::default()
+    });
+    assert!(ui.settle(SETTLE), "the two states did not load");
+    fn fail(ui: &Ui, what: &str) -> ! {
+        panic!("{what}:\n{}", ui.tree_text())
+    }
+    ui.click(&Target::label("Tools").role("button")).unwrap();
+    ui.settle(SETTLE);
+    ui.click(&Target::containing("Posture model").role("button"))
+        .unwrap();
+    ui.settle(SETTLE);
+    ui.click(&Target::label("Auto")).unwrap();
+    ui.settle(SETTLE);
+    ui.click(&Target::label("BONE_UPPER")).unwrap();
+    ui.settle(SETTLE);
+    ui.click(&Target::containing("Build").role("button"))
+        .unwrap();
+    if !ui.settle(SETTLE) {
+        fail(&ui, "the model did not build");
+    }
+    ui.click(&Target::containing("Options").role("button"))
+        .unwrap_or_else(|e| fail(&ui, &format!("{e:#}")));
+    ui.settle(SETTLE);
+    ui.click(&Target::containing("Carry an image...").role("button"))
+        .unwrap_or_else(|e| fail(&ui, &format!("{e:#}")));
+    ui.settle(SETTLE);
+    // The MR is offered; the states' own CTs are not.
+    let mr = Target::containing("A: MR T2 phantom");
+    if !ui.has(&mr) {
+        fail(&ui, "the MR is not offered");
+    }
+    if ui.has(&Target::containing("A: CT")) || ui.has(&Target::containing("B: CT")) {
+        fail(&ui, "a state's own series is offered");
+    }
+    ui.click(&mr).unwrap();
+    ui.settle(SETTLE);
+    let scanner = ui.find(&Target::label("Scanner frame")).unwrap();
+    assert_eq!(
+        scanner.checked,
+        Some(true),
+        "the shared frame is not the default"
+    );
+    assert!(
+        ui.find(&Target::label("The registration"))
+            .unwrap()
+            .disabled,
+        "a registration offered where there is none"
+    );
+    assert_all_named(&ui, "the posture window's Carry an image menu");
+    ui.click(&Target::label("Carry").role("button"))
+        .unwrap_or_else(|e| fail(&ui, &format!("{e:#}")));
+    if !ui.settle(SETTLE) {
+        fail(&ui, "the image was not carried");
+    }
+    ui.key("Escape").unwrap();
+    ui.settle(SETTLE);
+    if !ui.has(&Target::containing(
+        "Carried A: MR T2 phantom: laid in the scanner",
+    )) {
+        fail(&ui, "no line saying how it was laid");
+    }
+    if !ui.has(&Target::label("Carried image")) {
+        fail(&ui, "Show is not on the carried image");
+    }
+    // To the end of the path and back to the model's own images.
+    ui.click(&Target::label("To the last state")).unwrap();
+    assert!(ui.settle(SETTLE));
+    assert!(ui.has_label("t 1.00"), "{}", ui.tree_text());
+    ui.click(&Target::label("📤 Export").role("button"))
+        .unwrap_or_else(|e| fail(&ui, &format!("{e:#}")));
+    ui.settle(SETTLE);
+    let export = ui
+        .find(&Target::label("Carried image at t (DICOM)..."))
+        .unwrap_or_else(|e| fail(&ui, &format!("{e:#}")));
+    assert!(!export.disabled, "the carried export is disabled");
+    ui.key("Escape").unwrap();
+    ui.settle(SETTLE);
+    ui.click(&Target::label("Carried image")).unwrap();
+    ui.settle(SETTLE);
+    ui.click(&Target::label("A moving forward")).unwrap();
+    assert!(ui.settle(SETTLE));
+    if ui.has(&Target::label("Carried image").role("combobox")) {
+        fail(&ui, "Show stayed on the carried image");
+    }
+    assert_all_named(&ui, "the posture window with a carried image");
+}
+
 /// A state that lacks structures the other has: the window says which, and
 /// offers the automatic model that makes them (not run here: it would
 /// download its weights).
@@ -2015,4 +2174,97 @@ fn a_proton_ct_is_shown_in_rsp_not_rounded_to_whole_hu() {
         "the Hounsfield presets offered on RSP:\n{}",
         ui.tree_text()
     );
+}
+
+/// *Structure details* on a proton CT: the values inside a structure in
+/// RSP to the stored thousandth, under a heading that says RSP - each
+/// structure's mean RSP, not its stored integers or whole units.
+#[test]
+fn structure_details_read_a_proton_ct_s_structures_in_rsp() {
+    use rust_dicom_station::dicom_export::{self, ExportParams};
+    use rust_dicom_station::dicomseg::SegSeries;
+    use rust_dicom_station::progress::Progress;
+    use rust_dicom_station::segmentation::Segmentation;
+    let _turn = turn();
+    let dir = common::target_dir("ui-test-rsp-details");
+    let vol = common::rsp_volume();
+    common::derived_series(&dir, &vol, "RSP");
+    // A segment on it, written beside it.
+    let mut study = rust_dicom_station::loader::load_directory(&dir, &Progress::default())
+        .expect("the proton CT loads");
+    let [nx, ny, _] = vol.dims;
+    let mut mask = vec![0u8; vol.data.len()];
+    let mut stored = Vec::new();
+    for k in 1..4 {
+        for j in 2..5 {
+            for i in 2..7 {
+                mask[(k * ny + j) * nx + i] = 1;
+                stored.push(f64::from(vol.data[(k * ny + j) * nx + i]));
+            }
+        }
+    }
+    let mean = stored.iter().sum::<f64>() / stored.len() as f64 * 0.001;
+    let se = &study.series[study.active_series];
+    let mut ser = SegSeries::new(
+        "Regions".into(),
+        study.volume.grid(),
+        se.uid.clone(),
+        se.study_uid.clone(),
+    );
+    ser.segs.push(Segmentation::from_mask(
+        "Insert".into(),
+        [220, 40, 40],
+        vol.dims,
+        mask,
+    ));
+    study.seg_series.push(ser);
+    dicom_export::export_derived(
+        &study,
+        &dir,
+        &ExportParams::for_study(&study),
+        &Progress::default(),
+    )
+    .expect("the segment is written");
+
+    let mut ui = Ui::open(Opts {
+        datasets: [Some(dir), None],
+        ..Opts::default()
+    });
+    assert!(ui.settle(SETTLE), "the proton CT did not finish loading");
+    let out = common::target_dir("ui-test-out");
+    for step in [
+        r#"{"click": {"label": "Modules", "role": "button"}}"#,
+        r#"{"click": "Structure details"}"#,
+        r#"{"key": "Escape"}"#,
+    ] {
+        ui.run_step(&serde_json::from_str(step).unwrap(), &out)
+            .unwrap_or_else(|e| panic!("{step}: {e:#}\n{}", ui.tree_text()));
+    }
+    // Unfold the section: its own arrow, or egui's header button.
+    let arrow = Target::label("Unfold Structure details");
+    if ui.has(&arrow) {
+        ui.click(&arrow).unwrap();
+    } else {
+        ui.click(&Target::label("Structure details").role("button"))
+            .unwrap();
+    }
+    ui.settle(SETTLE);
+    assert!(
+        ui.has(&Target::containing("RSP (min / mean / max)")),
+        "the values not headed in RSP:\n{}",
+        ui.tree_text()
+    );
+    let want = format!("{mean:.3}");
+    let cell = ui
+        .find_all(&Target::containing(" / ").role("label"))
+        .into_iter()
+        .map(|h| h.text)
+        .find(|t| t.split(" / ").nth(1) == Some(want.as_str()))
+        .unwrap_or_else(|| panic!("no row with the mean RSP {want}:\n{}", ui.tree_text()));
+    assert!(
+        cell.split(" / ")
+            .all(|v| v.split('.').nth(1).map(str::len) == Some(3)),
+        "three decimals, the stored step: {cell:?}"
+    );
+    assert!(!ui.has(&Target::containing("Grey (min").role("label")));
 }

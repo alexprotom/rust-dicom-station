@@ -1175,12 +1175,305 @@ fn a_posture_template_gathers_samples_and_predicts_one_scan() {
                "lattice_mm": 10.0, "analysis_mm": 3.0}),
     );
     assert_eq!(by_name["template"]["name"], "phantoms", "{by_name}");
+    // In the second scanner's frame: the phantoms' second scans placed the
+    // upper bone turned 6 degrees, and the predicted state stands so; and
+    // scaled by a parameter no sample carries, refused.
+    let laid = call(
+        c,
+        "predict_posture",
+        json!({"dataset": h, "template": "phantoms", "organs": false, "scanner_frame": true,
+               "lattice_mm": 10.0, "analysis_mm": 3.0}),
+    );
+    let rot: f64 = laid["states"][1]["into_anchor"]["rotation_deg"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{laid}"))
+        .iter()
+        .map(|v| v.as_f64().unwrap().abs())
+        .sum();
+    assert!(rot > 3.0, "{laid}");
+    let e = fail(
+        c,
+        "predict_posture",
+        json!({"dataset": h, "template": "phantoms", "scale": ["hip_flexion_l", 60.0]}),
+    );
+    assert!(e.contains("hip_flexion_l"), "{e}");
+    // The anatomical angles: the phantom has no pelvis, spine or femur.
+    let ang = call(
+        c,
+        "measure_posture_angles",
+        json!({"datasets": [h, hb], "detail": "full"}),
+    );
+    assert_eq!(ang["states"].as_array().unwrap().len(), 2, "{ang}");
+    assert!(ang["parameters"].as_array().unwrap().is_empty(), "{ang}");
+    let e = fail(c, "measure_posture_angles", json!({"datasets": []}));
+    assert!(e.contains("at least one"), "{e}");
     let e = fail(
         c,
         "predict_posture",
         json!({"dataset": h, "template": "nowhere"}),
     );
     assert!(e.contains("phantoms"), "the error lists the templates: {e}");
+}
+
+/// Width and height of a PNG from its IHDR chunk.
+fn png_size(bytes: &[u8]) -> (u32, u32) {
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "a PNG");
+    let be = |i: usize| u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    (be(16), be(20))
+}
+
+/// The posture tools on the articulated phantom (its lower bone hinged 40
+/// degrees): the model kept as a handle, its rows filtered, a frame half
+/// way, points carried there and back, pictures of a dataset and of the
+/// model, another image of the first position carried along by a
+/// registration and in the scanner's frame, and the handle let go.
+#[test]
+fn a_posture_model_is_kept_drawn_sampled_and_carries_an_image() {
+    use rust_dicom_station::gen_test_data::{self, ArticulatedParams};
+    let dir = common::target_dir("test_mcp_tools_posture_handles");
+    let [a, b] = gen_test_data::generate_articulated(
+        &dir.join("pair"),
+        &ArticulatedParams::default(),
+        &Progress::default(),
+    )
+    .unwrap();
+    // The phantom's patient name holds words of this test's answers
+    // ("posture1"); a code that is in none.
+    for f in [&a, &b] {
+        common::name_the_patient(f, "ZQX^KWV", "ZQX001", "");
+    }
+    let mut core = core_for(&dir);
+    let c = &mut core;
+    call(c, "open_dataset", json!({"path": a}));
+    call(c, "open_dataset", json!({"path": b}));
+    // The first position again: the image to carry.
+    call(c, "open_dataset", json!({"path": a}));
+
+    // A dataset says what its values are.
+    let d = call(c, "describe_dataset", json!({"dataset": "ds1"}));
+    let s0 = &d["series"][0];
+    assert_eq!(s0["unit"], "HU", "{d}");
+    assert_eq!(s0["hounsfield"], true, "{d}");
+    let range = s0["value_range"].as_array().unwrap();
+    assert!(
+        range[0].as_f64().unwrap() < range[1].as_f64().unwrap(),
+        "{d}"
+    );
+
+    // A picture of a dataset: square millimetres, directions named, the
+    // bones outlined, written when asked.
+    let v = call(
+        c,
+        "render_view",
+        json!({"dataset": "ds1", "plane": "coronal", "contours": ["BONE_*"], "size": 256,
+               "save": true}),
+    );
+    let png = v["png_base64"].as_str().unwrap();
+    assert!(png.starts_with("iVBORw0KGgo"), "base64 of a PNG");
+    assert_eq!(
+        v["width"]
+            .as_u64()
+            .unwrap()
+            .max(v["height"].as_u64().unwrap()),
+        256,
+        "{v}"
+    );
+    assert_eq!(v["down"], "I", "coronal rows run superior to inferior: {v}");
+    let outlined = v["outlined"].as_array().unwrap();
+    assert_eq!(outlined.len(), 2, "{v}");
+    assert!(outlined.iter().any(|o| o["on_this_plane"] == true), "{v}");
+    assert!(
+        v["file"].as_str().unwrap().starts_with("output/session"),
+        "{v}"
+    );
+    let written: Vec<_> = walkdir::WalkDir::new(dir.join("out"))
+        .into_iter()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "png"))
+        .collect();
+    assert_eq!(written.len(), 1);
+    let (w, h) = png_size(&std::fs::read(written[0].path()).unwrap());
+    assert_eq!(
+        (w as u64, h as u64),
+        (v["width"].as_u64().unwrap(), v["height"].as_u64().unwrap())
+    );
+    let e = fail(c, "render_view", json!({"plane": "axial"}));
+    assert!(e.contains("dataset"), "{e}");
+    let e = fail(c, "render_view", json!({"dataset": "ds1", "slice": 100000}));
+    assert!(e.contains("slice"), "{e}");
+
+    // A registration with the first state fixed lays the other image on
+    // it; the model carries it, and writes it at the end.
+    call(
+        c,
+        "register",
+        json!({"fixed": {"dataset": "ds1"}, "moving": {"dataset": "ds3"},
+               "method": "elastix_rigid", "levels": 1, "iterations": 20, "samples": 500}),
+    );
+    let pm = call(
+        c,
+        "build_posture_model",
+        json!({"datasets": ["ds1", "ds2"], "anchor": "BONE_UPPER", "lattice_mm": 10.0,
+               "analysis_mm": 3.0, "structures": ["bone_lower"], "carry": "ds3",
+               "carry_registration": "reg1", "write": true, "export_t": 1.0}),
+    );
+    assert_eq!(pm["posture"], "posture1", "{pm}");
+    let rows = pm["structures"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "only the row asked: {pm}");
+    assert_eq!(rows[0]["structure"], "BONE_LOWER");
+    assert!(
+        pm["carried"]["laid"]
+            .as_str()
+            .unwrap()
+            .contains("registration"),
+        "{pm}"
+    );
+    assert!(pm["carried_frame"]["images"].as_u64().unwrap() > 0, "{pm}");
+    assert!(
+        pm["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "carried/"),
+        "{pm}"
+    );
+
+    // The tables again, every bone, in full.
+    let t = call(
+        c,
+        "posture_tables",
+        json!({"posture": "posture1", "structures": ["BONE_*"], "detail": "full"}),
+    );
+    let lower = t["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["body"] == "BONE_LOWER")
+        .unwrap_or_else(|| panic!("{t}"));
+    let full_angle = lower["angle_deg"].as_f64().unwrap();
+    assert!((full_angle - 40.0).abs() < 3.0, "{t}");
+
+    // Half way, the bone has turned half as far.
+    let f = call(
+        c,
+        "posture_frame",
+        json!({"posture": "posture1", "t": 0.5, "write": true}),
+    );
+    let half = f["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["body"] == "BONE_LOWER")
+        .unwrap_or_else(|| panic!("{f}"));
+    assert!(
+        (half["angle_deg"].as_f64().unwrap() - full_angle / 2.0).abs() < 0.5,
+        "{f}"
+    );
+    assert!(f["written"]["images"].as_u64().unwrap() > 0, "{f}");
+    let e = fail(c, "posture_frame", json!({"posture": "posture1", "t": 3.0}));
+    assert!(e.contains("within"), "{e}");
+
+    // The bones' first centroids carried to the end and back again.
+    let f0 = call(c, "posture_frame", json!({"posture": "posture1", "t": 0.0}));
+    let centroids: Vec<Value> = f0["structures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["structure"].as_str().unwrap().starts_with("BONE_"))
+        .map(|s| s["first_centroid_at_t_mm"].clone())
+        .collect();
+    assert_eq!(centroids.len(), 2, "{f0}");
+    let there = call(
+        c,
+        "posture_sample",
+        json!({"posture": "posture1", "points": centroids, "t": 1.0}),
+    );
+    let at_t: Vec<Value> = there["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["at_t_mm"].clone())
+        .collect();
+    let back = call(
+        c,
+        "posture_sample",
+        json!({"posture": "posture1", "points": at_t, "t": 1.0, "inverse": true}),
+    );
+    for (q, c0) in back["points"].as_array().unwrap().iter().zip(&centroids) {
+        let d: f64 = (0..3)
+            .map(|i| (q["first_state_mm"][i].as_f64().unwrap() - c0[i].as_f64().unwrap()).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        assert!(d < 1.0, "there and back: {d} mm, {back}");
+    }
+    let e = fail(
+        c,
+        "posture_sample",
+        json!({"posture": "posture1", "points": [[0.0, 0.0, 0.0]], "t": 0.5,
+               "state_coordinates": true}),
+    );
+    assert!(e.contains("state"), "{e}");
+
+    // Pictures of the model: half way with the outlines, the Jacobian, and
+    // the carried image; a picture of nothing carried is refused below.
+    let m = call(
+        c,
+        "render_view",
+        json!({"posture": "posture1", "t": 0.5, "plane": "sagittal",
+               "centre_on": "BONE_LOWER", "contours": ["*"], "size": 200}),
+    );
+    assert_eq!(m["t"], 0.5, "{m}");
+    assert!(
+        m["outlined"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["structure"] == "BONE_LOWER" && o["on_this_plane"] == true),
+        "{m}"
+    );
+    call(
+        c,
+        "render_view",
+        json!({"posture": "posture1", "show": "jacobian", "size": 128}),
+    );
+    let cv = call(
+        c,
+        "render_view",
+        json!({"posture": "posture1", "show": "carried", "size": 128}),
+    );
+    assert_eq!(cv["show"], "carried", "{cv}");
+
+    // The image the other way round is refused; in the scanner's frame it
+    // is laid as it is, and written at the last state.
+    call(
+        c,
+        "register",
+        json!({"fixed": {"dataset": "ds3"}, "moving": {"dataset": "ds1"},
+               "method": "elastix_rigid", "levels": 1, "iterations": 20, "samples": 500}),
+    );
+    let e = fail(
+        c,
+        "posture_carry",
+        json!({"posture": "posture1", "dataset": "ds3", "registration": "reg2"}),
+    );
+    assert!(e.contains("fixed"), "{e}");
+    let pc = call(
+        c,
+        "posture_carry",
+        json!({"posture": "posture1", "dataset": "ds3", "align": "scanner", "write": true}),
+    );
+    assert!(
+        pc["carried"]["laid"].as_str().unwrap().contains("scanner"),
+        "{pc}"
+    );
+    assert!(pc["written"]["images"].as_u64().unwrap() > 0, "{pc}");
+
+    let s = call(c, "describe_session", json!({}));
+    assert_eq!(s["postures"][0]["posture"], "posture1", "{s}");
+    call(c, "close_posture", json!({"posture": "posture1"}));
+    let e = fail(c, "posture_tables", json!({"posture": "posture1"}));
+    assert!(e.contains("no posture model"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Every file under `from`, copied to the same place under `to`.

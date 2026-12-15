@@ -1022,7 +1022,7 @@ fn staging_copies_stay_out_and_a_study_follows_its_files_and_its_folder() {
     assert_eq!(c.series["7.1.1"].files.len(), 2);
     assert_eq!(c.studies["7.1"].patient, "P01-002");
     assert_eq!(c.ignore, ["Incom*"], "the person's patterns are kept");
-    assert!(catalog::is_ignored_folder("Pryanick-PACS-duplicates", &[]));
+    assert!(catalog::is_ignored_folder("PACS-duplicates", &[]));
     assert!(!catalog::is_ignored_folder("P01-002", &c.ignore));
 }
 

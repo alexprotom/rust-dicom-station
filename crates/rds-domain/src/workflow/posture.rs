@@ -103,6 +103,19 @@ pub struct PostureRequest {
     /// Keep what a posture template needs of a pair's model
     /// ([`PostureOutcome::sample`], [`crate::posture::template`]).
     pub sample: bool,
+    /// How the residual is fitted when there is one: a B-spline
+    /// registration scaled until it does not fold, or a velocity fitted
+    /// directly by the image and the organs ([`crate::posture::residual`]).
+    pub residual_fit: fit::ResidualFit,
+    /// Structures that follow the velocity residual and do not drive it,
+    /// besides those whose content changes ([`fit::content_changes`]).
+    pub follow_only: Vec<String>,
+    /// The body fits leave out the faces a scan's field of view cuts, and
+    /// the points the other scan does not see.
+    pub cut_faces: bool,
+    /// A rib that cannot be fitted on its own (the scans cut it) takes its
+    /// vertebra's motion plus a small hinge instead of being left out.
+    pub rib_hinges: bool,
 }
 
 /// The WEPL column's beam, in IEC 61217 angles read in the first state's
@@ -116,13 +129,83 @@ pub struct WeplBeam {
 }
 
 impl WeplBeam {
-    fn beam(&self, position: &str) -> measure::Beam {
+    /// The beam for a first state lying as `position` says; `rsp` per
+    /// state, whether its image is in relative stopping power ([`is_rsp`]).
+    fn beam(&self, position: &str, rsp: Vec<bool>) -> measure::Beam {
         let mut b = measure::Beam::iec(self.gantry_deg, self.couch_deg, position);
         if let Some(h) = &self.hlut {
             b.hlut = h.clone();
         }
+        b.rsp = rsp;
         b
     }
+}
+
+/// Whether a study's displayed series is in relative stopping power (a
+/// proton CT: not Hounsfield, Rescale Type `RSP`), whose values the WEPL
+/// integrates as they are.
+pub fn is_rsp(study: &LoadedStudy) -> bool {
+    study
+        .series
+        .get(study.active_series)
+        .is_some_and(|s| !s.hounsfield() && s.unit().eq_ignore_ascii_case("RSP"))
+}
+
+/// The anatomical frames of one study's bones and its posture parameters
+/// ([`crate::posture::anatomy`]), from its own structure set (the state's,
+/// as [`build`] picks it), in its own scanner's patient axes: what one scan
+/// says of a posture, no model needed. Only the bones the parameters read
+/// (hip bones, sacrum, vertebrae, femurs) are rasterized, on the study's
+/// grid coarsened to `analysis_mm`.
+#[allow(clippy::type_complexity)]
+pub fn study_anatomy(
+    state: &StateInput,
+    analysis_mm: f64,
+    p: &Progress,
+) -> Result<(
+    Vec<crate::posture::anatomy::BoneFrame>,
+    Vec<(crate::posture::anatomy::Param, Option<f64>)>,
+)> {
+    use crate::posture::anatomy::{self, Role};
+    let st = state.study;
+    if !st.has_volume() {
+        bail!("'{}' has no image volume", state.label);
+    }
+    let si = structure_set(state)
+        .with_context(|| format!("'{}' has no structure set to read bones from", state.label))?;
+    let grid = st.volume.grid();
+    let agrid = coarsen(&grid, analysis_mm);
+    let mut names: Vec<String> = Vec::new();
+    let mut masks: Vec<BoxedMask> = Vec::new();
+    for roi in &st.structure_sets[si].rois {
+        check(p)?;
+        if anatomy::role(&roi.name) == Role::Other || names.iter().any(|n| key(n) == key(&roi.name))
+        {
+            continue;
+        }
+        let Some(m) = segmentation::rasterize_roi(&grid, roi) else {
+            continue;
+        };
+        let coarse = if grid.matches(&agrid) {
+            m
+        } else {
+            sample_down(&m, &grid, &agrid)
+        };
+        masks.push(BoxedMask::pack(&coarse, agrid.dims));
+        names.push(roi.name.clone());
+    }
+    let refs: Vec<&BoxedMask> = masks.iter().collect();
+    // A bone on the face of the scan is cut by it.
+    let cut: Vec<bool> = masks
+        .iter()
+        .map(|m| {
+            m.bbox()
+                .is_none_or(|(lo, hi)| (0..3).any(|a| lo[a] == 0 || hi[a] + 1 >= agrid.dims[a]))
+        })
+        .collect();
+    let frames = anatomy::frames_with(&names, &refs, &agrid, &Rigid::IDENTITY, &cut);
+    let params = anatomy::parameters(&frames);
+    Ok((frames, params))
 }
 
 impl Default for PostureRequest {
@@ -142,6 +225,10 @@ impl Default for PostureRequest {
             smooth_chain: true,
             patient_only: true,
             sample: false,
+            residual_fit: fit::ResidualFit::BSpline,
+            follow_only: Vec::new(),
+            cut_faces: false,
+            rib_hinges: false,
         }
     }
 }
@@ -365,7 +452,7 @@ fn key(name: &str) -> String {
 }
 
 /// The structure set of a state.
-fn structure_set(s: &StateInput) -> Option<usize> {
+pub(crate) fn structure_set(s: &StateInput) -> Option<usize> {
     let st = s.study;
     if let Some(i) = s.structure_set {
         return (i < st.structure_sets.len()).then_some(i);
@@ -777,6 +864,8 @@ fn prepare(
                     color: per_state[0][&common[ai]].color,
                     fixed: own_masks[0][ai].clone(),
                     moving: own_masks[st][ai].clone(),
+                    hinge: None,
+                    hinge_only: false,
                 };
                 let f = fit::fit_pair(
                     &own_vols[0],
@@ -958,6 +1047,20 @@ pub fn build(states: &[StateInput], req: &PostureRequest, p: &Progress) -> Resul
             out
         }
     };
+    // With rib hinges, a rib's vertebra among the bodies.
+    let candidates = body_keys.clone();
+    let parent_of = |i: usize| -> Option<usize> {
+        if !req.rib_hinges {
+            return None;
+        }
+        let n = fit::rib_number(&common[i])? as usize;
+        candidates
+            .iter()
+            .copied()
+            .find(|&j| vertebra_level(&common[j]) == Some(7 + n))
+    };
+    // A rib the rules below leave out hangs on its vertebra instead.
+    let mut hinge_only: Vec<usize> = Vec::new();
     // A rigid fit needs a body with extent along every axis: one contoured
     // on a slice or two (a marker, a carina point drawn as a contour) turns
     // nowhere in the fit, and would read as a body that stood still.
@@ -969,6 +1072,10 @@ pub fn build(states: &[StateInput], req: &PostureRequest, p: &Progress) -> Resul
                     .bbox()
                     .is_none_or(|(lo, hi)| (0..3).any(|a| hi[a] - lo[a] + 1 < MIN_BODY_VOXELS))
             });
+            if thin && Some(i) != anchor_idx && parent_of(i).is_some() {
+                hinge_only.push(i);
+                return true;
+            }
             if thin && Some(i) != anchor_idx {
                 warnings.push(format!(
                     "'{}' is under {MIN_BODY_VOXELS} voxels thick along an axis on a state: too thin \
@@ -988,6 +1095,10 @@ pub fn build(states: &[StateInput], req: &PostureRequest, p: &Progress) -> Resul
                 .iter()
                 .fold((f64::INFINITY, 0.0f64), |(a, b), &x| (a.min(x), b.max(x)));
             let unequal = hi > 0.0 && (hi - lo) / hi > MAX_BODY_VOLUME_CHANGE;
+            if unequal && Some(i) != anchor_idx && parent_of(i).is_some() {
+                hinge_only.push(i);
+                return true;
+            }
             if unequal && Some(i) != anchor_idx {
                 warnings.push(format!(
                     "'{}' is contoured with {:.0} % less volume on one state than on another: \
@@ -1016,6 +1127,8 @@ pub fn build(states: &[StateInput], req: &PostureRequest, p: &Progress) -> Resul
                 color: colors[i],
                 fixed: masks[i][k].clone(),
                 moving: masks[i][k + 1].clone(),
+                hinge: parent_of(i).map(|j| display[j].clone()),
+                hinge_only: hinge_only.contains(&i),
             })
             .collect();
         let linear = match (req.mode, &req.linear) {
@@ -1033,14 +1146,39 @@ pub fn build(states: &[StateInput], req: &PostureRequest, p: &Progress) -> Resul
             .position(|&e| e)
             .map(|i| masks[i][k].clone())
             .filter(|m| !m.is_empty());
+        let body_end = external
+            .iter()
+            .position(|&e| e)
+            .map(|i| masks[i][k + 1].clone())
+            .filter(|m| !m.is_empty());
+        // The structures that are no bodies, for the velocity residual's
+        // organ term: neither a bone nor the outline.
+        let organs: Vec<fit::OrganInput> = match &req.residual_fit {
+            fit::ResidualFit::Velocity(_) if req.residual.is_some() => (0..common.len())
+                .filter(|&i| !external[i] && !fit::is_bone(&common[i]) && !body_keys.contains(&i))
+                .map(|i| fit::OrganInput {
+                    name: display[i].clone(),
+                    fixed: masks[i][k].clone(),
+                    moving: masks[i][k + 1].clone(),
+                    follow: req.follow_only.iter().any(|f| key(f) == common[i]),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let opts = FitOptions {
             mode: req.mode,
             reach_mm: req.reach_mm,
             residual: req.residual.clone(),
             linear,
             keep_weights: req.smooth_chain && states.len() >= 3,
-            cover: req.residual.is_some().then(|| coverage[k + 1].clone()),
+            cover: (req.residual.is_some() || req.cut_faces || req.rib_hinges)
+                .then(|| coverage[k + 1].clone()),
+            cover_start: (req.cut_faces || req.rib_hinges).then(|| coverage[k].clone()),
             body: body.filter(|_| req.residual.is_some()),
+            body_end: body_end.filter(|_| req.residual.is_some()),
+            cut_faces: req.cut_faces,
+            residual_fit: req.residual_fit.clone(),
+            organs,
             ..FitOptions::default()
         };
         let seg = fit::fit_segment(
@@ -1147,7 +1285,12 @@ pub fn build(states: &[StateInput], req: &PostureRequest, p: &Progress) -> Resul
             joints: &joints,
             anchor_rms_mm: &anchor_rms,
             samples_per_segment: req.samples_per_segment,
-            beam: req.wepl.as_ref().map(|w| w.beam(&model.states[0].position)),
+            beam: req.wepl.as_ref().map(|w| {
+                w.beam(
+                    &model.states[0].position,
+                    states.iter().map(|s| is_rsp(s.study)).collect(),
+                )
+            }),
         },
         p,
     );
@@ -1197,9 +1340,43 @@ fn make_sample(
             motion: Pose::of(&b.motion),
             fit_mm: if b.anchor { 0.0 } else { b.mean_after_mm },
             anchor: b.anchor,
+            frame: None,
         });
         names.push(b.name.clone());
         body_masks.push(&masks[i][0]);
+    }
+    // Each bone's anatomical frame at the first state, so a template can
+    // read its relations in them.
+    // A bone either scan cuts keeps no frame: its relations stay in patient
+    // axes.
+    let cut: Vec<bool> = names
+        .iter()
+        .map(|n| tables.structures.iter().any(|r| &r.name == n && r.is_cut()))
+        .collect();
+    let frames =
+        crate::posture::anatomy::frames_with(&names, &body_masks, agrid, &Rigid::IDENTITY, &cut);
+    // Only frames found from anatomy, not a bone's principal axes.
+    for (b, &c) in bodies.iter_mut().zip(&cut) {
+        b.frame = frames
+            .iter()
+            .find(|f| f.name == b.name)
+            .filter(|f| !c && f.kind != crate::posture::anatomy::Kind::Principal)
+            .map(|f| f.axes);
+    }
+    // The pair's posture parameters' changes, to scale a template by.
+    let mut params = BTreeMap::new();
+    if let Some(a) = &tables.anatomy {
+        for r in &a.rows {
+            if let Some(c) = r.whole_change() {
+                params.insert(r.param.key(), c);
+            }
+        }
+    }
+    if let (Some(a), Some(b)) = (
+        model.states.first().and_then(|s| s.posture),
+        model.states.last().and_then(|s| s.posture),
+    ) {
+        params.insert("posture".to_string(), b - a);
     }
     let joints = template::contacts(&names, &body_masks, agrid, template::CONTACT_MM);
     // The organs as the bones alone carry them: the blend, no residual.
@@ -1240,6 +1417,7 @@ fn make_sample(
         bodies,
         joints,
         organs,
+        params,
     }
 }
 
@@ -1313,7 +1491,12 @@ pub fn reopen(
             joints: &joints,
             anchor_rms_mm: &prep.anchor_rms,
             samples_per_segment: req.samples_per_segment,
-            beam: req.wepl.as_ref().map(|w| w.beam(&model.states[0].position)),
+            beam: req.wepl.as_ref().map(|w| {
+                w.beam(
+                    &model.states[0].position,
+                    states.iter().map(|s| is_rsp(s.study)).collect(),
+                )
+            }),
         },
         p,
     );
@@ -1373,7 +1556,9 @@ pub const PREDICTION_CAVEAT: &str = "predicted by a posture template from how a 
 /// and nothing in its tables is checked against a scan (no Dice, no
 /// verdict on fits). Of `req`, the lattice, the analysis grid, the reach,
 /// the joints and the samples, the WEPL beam and *patient only* are read;
-/// the anchor is the root ([`auto_anchor`] on this one scan).
+/// the anchor is the root ([`auto_anchor`] on this one scan). The
+/// template's medians are taken as they are, in patient axes;
+/// [`predict_with`] for the other choices.
 pub fn predict(
     state: &StateInput,
     tmpl: &Template,
@@ -1381,12 +1566,105 @@ pub fn predict(
     organs: bool,
     p: &Progress,
 ) -> Result<PostureOutcome> {
+    let opts = PredictOptions {
+        organs,
+        ..PredictOptions::default()
+    };
+    predict_with(state, tmpl, req, &opts, p)
+}
+
+/// How [`predict_with`] reads a template.
+#[derive(Clone, Debug)]
+pub struct PredictOptions {
+    /// Move the organs the template has offsets for (true).
+    pub organs: bool,
+    /// Read the relations in the bones' anatomical frames where every
+    /// sample has them ([`template::StatsOptions::frames`]; false, the
+    /// default: patient axes).
+    pub frames: bool,
+    /// Scale the template by a posture parameter: its key
+    /// ([`crate::posture::anatomy::Param::key`], or `posture` for the one
+    /// typed for the states) and the change to predict
+    /// ([`template::StatsOptions::scale`]).
+    pub scale: Option<(String, f64)>,
+    /// Lay the predicted state in the second scanner's frame: the root
+    /// turned about its centroid as the cohort's root stands there
+    /// ([`Template::scanner_rotation`]), its image on a grid of the first
+    /// scan's axes around it, under a Frame of Reference of its own. False:
+    /// in the first scan's frame, the root where it was.
+    pub scanner_frame: bool,
+}
+
+impl Default for PredictOptions {
+    fn default() -> Self {
+        PredictOptions {
+            organs: true,
+            frames: false,
+            scale: None,
+            scanner_frame: false,
+        }
+    }
+}
+
+/// `g` laid through `r`: the same voxels, its origin and axes moved.
+fn grid_through(g: &Grid, r: &Rigid) -> Grid {
+    let rot = |v: crate::geometry::Vec3| crate::posture::se3::mat_vec(&r.r, v);
+    Grid {
+        origin: r.map(g.origin),
+        row_dir: rot(g.row_dir),
+        col_dir: rot(g.col_dir),
+        normal: rot(g.normal),
+        ..g.clone()
+    }
+}
+
+/// A grid of `g`'s axes and spacing holding `g`'s box laid through `r`:
+/// where an image of `g` moved by `r` is written, its slices still across
+/// the scanner's axis.
+fn scanner_grid(g: &Grid, r: &Rigid) -> Grid {
+    let axes = [g.row_dir, g.col_dir, g.normal];
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for c in 0..8usize {
+        let idx = [0, 1, 2].map(|a| {
+            if c >> a & 1 == 1 {
+                g.dims[a].saturating_sub(1) as f64
+            } else {
+                0.0
+            }
+        });
+        let q = r.map(g.voxel_to_patient(idx[0], idx[1], idx[2]));
+        for a in 0..3 {
+            lo[a] = lo[a].min(q.dot(axes[a]));
+            hi[a] = hi[a].max(q.dot(axes[a]));
+        }
+    }
+    Grid {
+        dims: [0, 1, 2].map(|a| ((hi[a] - lo[a]) / g.spacing[a]).ceil() as usize + 1),
+        origin: axes[0] * lo[0] + axes[1] * lo[1] + axes[2] * lo[2],
+        frame_of_reference_uid: crate::dicom_export::new_uid(),
+        ..g.clone()
+    }
+}
+
+/// [`predict`] with the template read as `opts` says.
+pub fn predict_with(
+    state: &StateInput,
+    tmpl: &Template,
+    req: &PostureRequest,
+    opts: &PredictOptions,
+    p: &Progress,
+) -> Result<PostureOutcome> {
     use crate::posture::polyrigid::{self, BodyOnLattice};
     let st = state.study;
     if !st.has_volume() {
         bail!("'{}' has no image volume", state.label);
     }
-    let edges = tmpl.edges(None);
+    let stats = template::StatsOptions {
+        frames: opts.frames,
+        scale: opts.scale.clone(),
+    };
+    let edges = tmpl.edges_with(None, &stats);
     let known = tmpl.bones();
     if known.is_empty() {
         bail!(
@@ -1394,7 +1672,16 @@ pub fn predict(
             template::MIN_EDGE_SAMPLES
         );
     }
-    let offsets: BTreeMap<String, template::OrganStats> = if organs {
+    if let Some((k, _)) = &opts.scale {
+        if !edges.values().any(|e| e.n >= template::MIN_EDGE_SAMPLES) {
+            let (n, _) = tmpl.param_samples(k);
+            bail!(
+                "scaled by '{k}', the template has no relation on {} patients or more ({n} of                  its patients carry the parameter)",
+                template::MIN_EDGE_SAMPLES
+            );
+        }
+    }
+    let offsets: BTreeMap<String, template::OrganStats> = if opts.organs {
         tmpl.organs(None)
             .into_iter()
             .filter(|(_, o)| o.n >= template::MIN_ORGAN_SAMPLES)
@@ -1497,7 +1784,65 @@ pub fn predict(
                 .unwrap_or_default()
         })
         .collect();
-    let pred = template::predict_bodies(&edges, &names, &cents, &joints, root);
+    // This patient's bones' anatomical frames, for the relations the
+    // template keeps in them.
+    let cut: Vec<bool> = body_masks.iter().map(|&m| edge_of(m)).collect();
+    let bone_frames =
+        crate::posture::anatomy::frames_with(&names, &body_masks, &agrid, &Rigid::IDENTITY, &cut);
+    let frames: Vec<Option<crate::posture::se3::M3>> = names
+        .iter()
+        .zip(&cut)
+        .map(|(n, &c)| {
+            bone_frames
+                .iter()
+                .find(|f| &f.name == n)
+                .filter(|f| !c && f.kind != crate::posture::anatomy::Kind::Principal)
+                .map(|f| f.axes)
+        })
+        .collect();
+    let pred = template::predict_bodies(&edges, &names, &cents, &frames, &joints, root);
+    let framed = edges
+        .values()
+        .filter(|e| e.n >= template::MIN_EDGE_SAMPLES && e.in_frame)
+        .count();
+    if framed > 0 {
+        provenance.push(format!(
+            "{framed} relation(s) of the template read in the bones' anatomical frames"
+        ));
+    }
+    if let Some((k, v)) = &opts.scale {
+        let (n, med) = tmpl.param_samples(k);
+        provenance.push(format!(
+            "the template scaled to a change of {k} of {v:.1} ({n} patient(s) carry it, median              {med:.1})"
+        ));
+    }
+    // The second scanner: the root turned as the cohort's stands there.
+    let scanner = if opts.scanner_frame {
+        match tmpl.scanner_rotation(&names[root], frames[root].as_ref(), &stats, None) {
+            Some((r, n)) => {
+                let c = cents[root];
+                let g = Rigid {
+                    r,
+                    t: c - crate::posture::se3::mat_vec(&r, c),
+                };
+                provenance.push(format!(
+                    "laid in the second scanner: {} turned {:.1} deg about its centroid, as the                      median of {n} patient(s) stands there",
+                    names[root],
+                    g.angle_deg()
+                ));
+                Some(g)
+            }
+            None => {
+                warnings.push(format!(
+                    "No patient of the template has {}: the prediction stays in the first scan's                      frame",
+                    names[root]
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let unreached: Vec<&str> = names
         .iter()
         .zip(&pred)
@@ -1643,6 +1988,12 @@ pub fn predict(
         posture: state.posture,
         grid: Some(grid0.clone()),
     };
+    // The predicted state's own grid: the first scan's, or around it laid
+    // in the second scanner.
+    let grid1 = match &scanner {
+        Some(g) => scanner_grid(&grid0, g),
+        None => grid0.clone(),
+    };
     // The cohort's second position, as its headers say it most often.
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     for s in &tmpl.samples {
@@ -1658,7 +2009,7 @@ pub fn predict(
             .max_by_key(|x| x.1)
             .map(|x| x.0.to_string())
             .unwrap_or_default(),
-        grid: Some(grid0.clone()),
+        grid: Some(grid1.clone()),
         ..StateInfo::default()
     };
     let mut model = PostureModel {
@@ -1666,7 +2017,7 @@ pub fn predict(
         grid: grid0.clone(),
         analysis: agrid.clone(),
         anchor: Anchor::Structure(names[root].clone()),
-        to_state: vec![Rigid::IDENTITY, Rigid::IDENTITY],
+        to_state: vec![Rigid::IDENTITY, scanner.unwrap_or(Rigid::IDENTITY)],
         states: vec![info0, info1],
         segments: vec![seg],
         ends: Vec::new(),
@@ -1680,10 +2031,14 @@ pub fn predict(
     // ---- the second state: the first carried to the end ----
     p.report(0.65, "The predicted image");
     let (fwd, back) = (&model.ends[0].0, &model.ends[0].1);
-    let predicted = Arc::new(apply::resample(&image, &grid0, |y| back.map(y)));
+    let into = model.to_state[1];
+    let from = into.inverse();
+    let mut predicted = apply::resample(&image, &grid1, |y| back.map(from.map(y)));
+    predicted.frame_of_reference_uid = grid1.frame_of_reference_uid.clone();
+    let predicted = Arc::new(predicted);
     let vols = vec![
         Arc::new(apply::resample(&image, &agrid, |x| x)),
-        Arc::new(apply::resample(&predicted, &agrid, |x| x)),
+        Arc::new(apply::resample(&predicted, &agrid, |x| into.map(x))),
     ];
     let full = BoxedMask::pack(&vec![1u8; agrid.dims.iter().product()], agrid.dims);
     let coverage = vec![full.clone(), full];
@@ -1722,7 +2077,10 @@ pub fn predict(
             joints: &joints,
             anchor_rms_mm: &[None, None],
             samples_per_segment: req.samples_per_segment,
-            beam: req.wepl.as_ref().map(|w| w.beam(&model.states[0].position)),
+            beam: req
+                .wepl
+                .as_ref()
+                .map(|w| w.beam(&model.states[0].position, vec![is_rsp(st); 2])),
         },
         p,
     );
@@ -1893,7 +2251,12 @@ pub fn check_prediction(
             joints: &joints,
             anchor_rms_mm: &prep.anchor_rms,
             samples_per_segment: req.samples_per_segment,
-            beam: req.wepl.as_ref().map(|w| w.beam(&model.states[0].position)),
+            beam: req.wepl.as_ref().map(|w| {
+                w.beam(
+                    &model.states[0].position,
+                    vec![is_rsp(first.study), is_rsp(truth.study)],
+                )
+            }),
         },
         p,
     );
@@ -1907,7 +2270,10 @@ pub fn check_prediction(
     // ---- the images, inside the patient, where both scans see ----
     p.report(0.92, "Comparing the images");
     let agrid = &prep.agrid;
-    let predicted = apply::resample(&pred.images[1], agrid, |x| x);
+    // The predicted image in its own frame (the first scan's, or the second
+    // scanner's), read in the anchor frame.
+    let into = pred.model.to_state[1];
+    let predicted = apply::resample(&pred.images[1], agrid, |x| into.map(x));
     let (unmoved, real) = (&prep.vols[0], &prep.vols[1]);
     let n = agrid.dims.iter().product::<usize>();
     let covered = |m: &BoxedMask| {
@@ -2069,6 +2435,22 @@ pub fn carry_to_state(
     k: usize,
     for_uid: &str,
 ) -> Result<Volume> {
+    carry_to_state_through(model, other, to_other, k, for_uid, None)
+}
+
+/// [`carry_to_state`] with a correction `pre` taken first: state `k`'s
+/// patient coordinates to where the carried image is to be read there (the
+/// soft tissue laid onto that state's contours after the bones,
+/// [`crate::workflow::posture_mr::refine_soft_tissue`]), so each voxel is
+/// still one interpolation of the original image.
+pub fn carry_to_state_through(
+    model: &PostureModel,
+    other: &Volume,
+    to_other: &Transform3,
+    k: usize,
+    for_uid: &str,
+    pre: Option<&Transform3>,
+) -> Result<Volume> {
     if k >= model.states.len() {
         bail!(
             "the model has {} states: no state {}",
@@ -2076,11 +2458,56 @@ pub fn carry_to_state(
             k + 1
         );
     }
+    carry_along(
+        model,
+        other,
+        to_other,
+        k as f64,
+        model.to_state[k],
+        for_uid,
+        pre,
+    )
+}
+
+/// [`carry_to_state`] at any time `t` of the path, laid in the anchor frame
+/// (the first state's patient coordinates, Frame of Reference `for_uid`):
+/// what the posture window shows of a carried image between the states,
+/// and writes as *Carried image at t*. At a state, [`carry_to_state`] lays
+/// it in that state's own coordinates instead, on its scan.
+pub fn carry_to_time(
+    model: &PostureModel,
+    other: &Volume,
+    to_other: &Transform3,
+    t: f64,
+    for_uid: &str,
+) -> Result<Volume> {
+    carry_along(
+        model,
+        other,
+        to_other,
+        t.clamp(0.0, model.span()),
+        Rigid::IDENTITY,
+        for_uid,
+        None,
+    )
+}
+
+/// The image carried to time `t` and laid by `into` (the anchor frame to
+/// the coordinates written), `pre` taken first as in
+/// [`carry_to_state_through`].
+fn carry_along(
+    model: &PostureModel,
+    other: &Volume,
+    to_other: &Transform3,
+    t: f64,
+    into: Rigid,
+    for_uid: &str,
+    pre: Option<&Transform3>,
+) -> Result<Volume> {
     if other.is_empty() {
         bail!("the image to carry has no voxels");
     }
-    let frame = model.frame(k as f64);
-    let into = model.to_state[k];
+    let frame = model.frame(t);
     let from = into.inverse();
     // The image's grid, laid on the first state and then into state k.
     let place = |q: crate::geometry::Vec3| into.map(to_other.unmap(q));
@@ -2096,7 +2523,10 @@ pub fn carry_to_state(
         ..g
     };
     let back = &frame.to_first;
-    let mut v = apply::resample(other, &grid, |y| to_other.map(back.map(from.map(y))));
+    let mut v = match pre {
+        None => apply::resample(other, &grid, |y| to_other.map(back.map(from.map(y)))),
+        Some(r) => apply::resample(other, &grid, |y| to_other.map(back.map(from.map(r.map(y))))),
+    };
     v.frame_of_reference_uid = for_uid.to_string();
     Ok(v)
 }
@@ -2180,7 +2610,31 @@ pub fn export_frame(
         .context("the first state has no image series")?;
     let frame = model.frame(t);
     p.set(format!("Rendering t = {t:.2}"));
-    let vol = apply::render(model, images, &frame, show, &model.grid)?;
+    // A predicted state laid in the second scanner ([`PredictOptions::scanner_frame`])
+    // is written at its end in its own frame, as a scan there would be.
+    let last = model.states.len() - 1;
+    let own = (is_predicted(model) && (t - model.span()).abs() < 1e-9)
+        .then(|| (model.to_state[last], model.states[last].grid.clone()))
+        .and_then(|(g, grid)| Some((g, grid?)))
+        .filter(|(g, _)| g.angle_deg() > 1e-6 || g.t.length() > 1e-6);
+    let mut vol = match &own {
+        Some((g, grid)) => {
+            let onto = grid_through(grid, &g.inverse());
+            let mut v = apply::render(model, images, &frame, show, &onto)?;
+            v.origin = grid.origin;
+            v.row_dir = grid.row_dir;
+            v.col_dir = grid.col_dir;
+            v.normal = grid.normal;
+            v
+        }
+        None => apply::render(model, images, &frame, show, &model.grid)?,
+    };
+    if own.is_some() {
+        vol.frame_of_reference_uid = images
+            .get(last)
+            .map(|v| v.frame_of_reference_uid.clone())
+            .unwrap_or_else(crate::dicom_export::new_uid);
+    }
     let series_uid = dicom_export::new_uid();
     let when = match model.param_at(t) {
         Some(v) => format!("t = {t:.2} ({v:.1})"),
@@ -2232,12 +2686,16 @@ pub fn export_frame(
         .and_then(|i| first.structure_sets.get(i));
     let mut structure_files = Vec::new();
     if let Some(ss) = set {
-        let mut carried = apply::carry_structure_set(ss, &frame.forward, format!("Posture {when}"));
+        let into_own = match &own {
+            Some((g, _)) => Field::from_map(&model.lattice, |q| g.map(frame.forward.map(q))),
+            None => frame.forward.clone(),
+        };
+        let mut carried = apply::carry_structure_set(ss, &into_own, format!("Posture {when}"));
         carried.referenced_series_uid = written.series_uid.clone();
         carried.file_name = String::new();
         carried.locked = false;
         carried.study_uid = source.study_uid.clone();
-        carried.frame_of_reference_uid = model.grid.frame_of_reference_uid.clone();
+        carried.frame_of_reference_uid = vol.frame_of_reference_uid.clone();
         for r in &mut carried.rois {
             r.description = format!("carried to {when}; {CAVEAT}");
         }

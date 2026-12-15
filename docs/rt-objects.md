@@ -27,7 +27,15 @@ Anybody else's description is left untouched.
 
 Axial views draw the **native closed contours**; sagittal and coronal views
 show the **reconstructed cross-section silhouette** of each ROI (even-odd
-crossing pairing of the contour stack). Per-ROI visibility toggles live in the
+crossing pairing of the contour stack). A ROI whose contours leave their
+slices - a structure set carried through a deformation, as the posture
+model carries the first state's - is drawn **linked** instead
+(`render::PreparedRoi`): each crossing at its own height, joined to the
+nearest crossing of the same side of the contours above and below it, a
+cap only where a pair of crossings has none on that side; in the axial view
+the parts of each contour within half a slice. Drawn as if each lay on its
+mean slice, such a set came out as lines across the sagittal and coronal
+views. Per-ROI visibility toggles live in the
 sidebar, with All/None shortcuts. **Every** structure set in the folder is
 loaded (e.g. one per 4DCT phase) and selectable; the set referencing the
 active image series (RTReferencedSeriesSequence) is chosen automatically and

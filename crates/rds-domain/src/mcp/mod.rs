@@ -39,6 +39,12 @@ use crate::progress::Progress;
 pub use config::Config;
 pub use session::Session;
 
+/// The key under which a tool hands back a picture (`render_view`): a PNG,
+/// base64. It is the one part of an answer the redactor does not read - it
+/// is pixels, drawn here with no text in them, not a string from a file -
+/// and the protocol layer sends it as an image block rather than as text.
+pub const IMAGE_KEY: &str = "png_base64";
+
 /// One tool as the client sees it.
 pub struct ToolSpec {
     pub name: &'static str,
@@ -78,7 +84,17 @@ impl Core {
         p: &Progress,
     ) -> Result<Value, phi::Public> {
         match self.call_raw(name, args, p) {
-            Ok(v) => Ok(self.session.json(v)),
+            Ok(mut v) => {
+                // A picture is set aside while the rest is scrubbed, and put
+                // back as it was: base64 is no text to redact, and a chance
+                // match inside it would only break the image.
+                let image = v.as_object_mut().and_then(|m| m.remove(IMAGE_KEY));
+                let mut out = self.session.json(v);
+                if let (Some(img), Some(m)) = (image, out.as_object_mut()) {
+                    m.insert(IMAGE_KEY.to_string(), img);
+                }
+                Ok(out)
+            }
             Err(e) => Err(self.session.text(&format!("{e:#}"))),
         }
     }

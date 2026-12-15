@@ -138,6 +138,52 @@ pub(super) enum ChartRow {
     Joint(String),
 }
 
+/// How *Carry an image* lays the image on the first state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) enum CarryHow {
+    /// A rigid fit by mutual information ([`crate::registration::mutual`]).
+    #[default]
+    Rigid,
+    /// The active registration, the first state fixed and the image moving.
+    Registration,
+    /// The two share the scanner's frame.
+    Scanner,
+}
+
+/// What is on screen: one of the model's [`Show`]s, and whether it is the
+/// carried image in place of the first state's (moved forward as it is).
+pub(super) type Seen = (Show, bool);
+
+/// What a frame is rendered from: the model, the images in place of the
+/// states', what is rendered of them, their GPU slicer.
+type Inputs = (
+    Arc<PostureModel>,
+    Vec<Arc<Volume>>,
+    Show,
+    Option<Arc<GpuSlicer>>,
+);
+
+/// Another image of the first state's position carried along the path
+/// (*Options ▸ Carry an image*, [`crate::workflow::posture::carry_alignment`]).
+pub(super) struct Carried {
+    /// What it is: the workspace, the modality and the description.
+    pub(super) label: String,
+    /// Its study, lean: its series (the modality and acquisition an export
+    /// keeps), its own volume and window.
+    pub(super) source: LoadedStudy,
+    /// The first state's patient coordinates to the image's.
+    pub(super) to_other: Arc<crate::registration::Transform3>,
+    /// The states' images with the carried one, on the first state's grid,
+    /// in place of the first; and their GPU slicer.
+    pub(super) images: Vec<Arc<Volume>>,
+    pub(super) slicer: Option<Arc<GpuSlicer>>,
+    /// How it was laid.
+    pub(super) line: String,
+    /// The first state's series it was laid on: a model of another first
+    /// state drops it.
+    pub(super) first_uid: String,
+}
+
 /// A finished build: the model, its tables, and what drawing it needs.
 pub(super) struct Built {
     pub(super) model: Arc<PostureModel>,
@@ -147,6 +193,9 @@ pub(super) struct Built {
     pub(super) images: Vec<Arc<Volume>>,
     /// The first state, lean: its series, volume and the structure set used.
     pub(super) first: LoadedStudy,
+    /// Every state's study, lean (a predicted model: the first alone): what
+    /// a carried image is written into at a state.
+    pub(super) studies: Vec<LoadedStudy>,
     /// The last state's frame of reference, for the registration export.
     pub(super) last_for: String,
     /// The first state's structures and their meshes, carried each frame.
@@ -162,15 +211,15 @@ pub(super) struct Built {
 }
 
 /// A key-frame build's answer.
-type Keys = (Show, bool, Vec<KeyFrame>);
+type Keys = (Seen, bool, Vec<KeyFrame>);
 /// An exact frame's answer: time, what it shows, the image, the field,
 /// the extras.
-type Exact = (f64, Show, Arc<Volume>, Arc<Field>, FrameExtras);
+type Exact = (f64, Seen, Arc<Volume>, Arc<Field>, FrameExtras);
 
 /// A live step's answer: the three planes on screen at a time.
 pub(super) struct Live {
     t: f64,
-    show: Show,
+    show: Seen,
     planes: Vec<Plane>,
     values: Vec<Vec<f32>>,
     forward: Arc<Field>,
@@ -178,6 +227,16 @@ pub(super) struct Live {
     /// Computed on the GPU; why not, when it was asked and failed.
     gpu: bool,
     why: Option<String>,
+}
+
+/// A series *Carry an image* offers (see
+/// [`ViewerApp::posture_carry_candidates`]).
+pub(super) struct CarryCandidate {
+    slot: usize,
+    series: usize,
+    text: String,
+    registered: bool,
+    same_frame: bool,
 }
 
 /// A state that lacks structures another has, and what would make them.
@@ -214,10 +273,10 @@ pub(super) struct PostureWin {
     /// The slider's time.
     pub(super) t: f64,
     /// What is on screen: time, show, exact.
-    pub(super) shown: Option<(f64, Show, bool)>,
+    pub(super) shown: Option<(f64, Seen, bool)>,
     pub(super) keys: Vec<KeyFrame>,
     /// What the key frames show, and whether they are on the full grid.
-    pub(super) keys_show: Show,
+    pub(super) keys_show: Seen,
     pub(super) keys_full: bool,
     pub(super) key_job: Option<Job<anyhow::Result<Keys>>>,
     pub(super) exact_job: Option<Job<anyhow::Result<Exact>>>,
@@ -289,6 +348,14 @@ pub(super) struct PostureWin {
     /// (the key: every state's names).
     pub(super) offer_key: String,
     pub(super) offers: Vec<Offer>,
+    /// *Options ▸ Carry an image*: the series picked (workspace, series of
+    /// its study), how it is laid, the job, what it made, and whether
+    /// *Show* is on it.
+    pub(super) carry_pick: Option<(usize, usize)>,
+    pub(super) carry_how: CarryHow,
+    pub(super) carry_job: Option<Job<anyhow::Result<Carried>>>,
+    pub(super) carried: Option<Carried>,
+    pub(super) carried_on: bool,
 }
 
 impl Default for PostureWin {
@@ -313,7 +380,7 @@ impl Default for PostureWin {
             t: 0.0,
             shown: None,
             keys: Vec::new(),
-            keys_show: Show::StartForward,
+            keys_show: (Show::StartForward, false),
             keys_full: false,
             key_job: None,
             exact_job: None,
@@ -355,6 +422,11 @@ impl Default for PostureWin {
             patient_only: true,
             offer_key: String::new(),
             offers: Vec::new(),
+            carry_pick: None,
+            carry_how: CarryHow::Rigid,
+            carry_job: None,
+            carried: None,
+            carried_on: false,
         }
     }
 }
@@ -470,10 +542,35 @@ impl ViewerApp {
         // Over a scan, tissue only; over the difference or the Jacobian
         // image there is no air to leave out.
         let scan = matches!(
-            self.posture.show,
+            self.posture_inputs()?.2,
             Show::StartForward | Show::EndBackward | Show::CrossFade
         );
         Some((b.model.lattice.clone(), v, self.posture.wash_gen, scan))
+    }
+
+    /// What is on screen now ([`Seen`]): the carried image only while
+    /// there is one.
+    fn posture_seen(&self) -> Seen {
+        (
+            self.posture.show,
+            self.posture.carried_on && self.posture.carried.is_some(),
+        )
+    }
+
+    /// What a frame is rendered from for what is seen: the model, the
+    /// states' images (the carried image first when it is seen), what is
+    /// rendered of them, and their GPU slicer.
+    fn posture_inputs(&self) -> Option<Inputs> {
+        let b = self.posture.built.as_ref()?;
+        Some(match (self.posture_seen(), &self.posture.carried) {
+            ((_, true), Some(c)) => (
+                b.model.clone(),
+                c.images.clone(),
+                Show::StartForward,
+                c.slicer.clone(),
+            ),
+            ((show, _), _) => (b.model.clone(), b.images.clone(), show, b.slicer.clone()),
+        })
     }
 
     /// The structure the table points at, as an ROI of the model
@@ -658,6 +755,7 @@ impl ViewerApp {
                 (None, None) => wp::build(&inputs, &req, p)?,
             };
             let first = studies[0].1.clone();
+            let lean: Vec<LoadedStudy> = studies.iter().map(|(_, s)| s.clone()).collect();
             let base_set = first.structure_sets.first().cloned();
             p.set("Meshing the structures");
             let base_meshes = base_set
@@ -679,6 +777,7 @@ impl ViewerApp {
                     .map(|(_, s)| s.volume.frame_of_reference_uid.clone())
                     .unwrap_or_default(),
                 first,
+                studies: lean,
                 base_set,
                 base_meshes: Arc::new(base_meshes),
                 warnings: o.warnings,
@@ -752,7 +851,19 @@ impl ViewerApp {
         self.posture.keys.clear();
         self.posture.field = None;
         self.posture.wash_vals = None;
-        self.posture_install(first, &zero, &extras, 0.0, Show::StartForward, true);
+        let seen = self.posture_seen();
+        let first = match (&self.posture.carried, seen.1) {
+            (Some(c), true) => c.images[0].clone(),
+            _ => first,
+        };
+        self.posture_install(
+            first,
+            &zero,
+            &extras,
+            0.0,
+            (Show::StartForward, seen.1),
+            true,
+        );
         if !self.posture.live {
             self.posture_start_keys();
         }
@@ -791,7 +902,7 @@ impl ViewerApp {
         s.study = Some(study);
         self.series_window[slot] = window;
         self.window_center[slot] = window.0;
-        self.window_width[slot] = window.1.max(1.0);
+        self.window_width[slot] = window.1.max(self.min_window_width(slot));
         self.chart[slot] = None;
         self.mark_all_saved(slot);
         self.shown[slot] = false;
@@ -800,15 +911,13 @@ impl ViewerApp {
 
     /// Render the key frames in the background, for what is shown now.
     fn posture_start_keys(&mut self) {
-        let Some(b) = self.posture.built.as_ref() else {
+        let Some((model, images, show, _)) = self.posture_inputs() else {
             return;
         };
         if let Some(j) = &self.posture.key_job {
             j.progress.cancel();
         }
-        let model = b.model.clone();
-        let images = b.images.clone();
-        let show = self.posture.show;
+        let seen = self.posture_seen();
         let n = self.posture.frames.clamp(2, 200);
         let budget = self.play.budget_mb.max(64) * (1 << 20);
         let grid = papply::working_grid(&model.grid, n, budget);
@@ -817,7 +926,7 @@ impl ViewerApp {
         let progress = Arc::new(Progress::default());
         progress.set("Key frames");
         self.posture.key_job = Some(Job::spawn(progress, move |p| {
-            papply::key_frames(&model, &images, n, show, &grid, &extras, p).map(|k| (show, full, k))
+            papply::key_frames(&model, &images, n, show, &grid, &extras, p).map(|k| (seen, full, k))
         }));
     }
 
@@ -835,13 +944,12 @@ impl ViewerApp {
 
     /// One live step: the planes on screen at the slider's time.
     fn posture_start_live(&mut self) {
-        let (Some(b), Some(slot)) = (self.posture.built.as_ref(), self.posture.slot) else {
+        let (Some((model, images, show, slicer)), Some(slot)) =
+            (self.posture_inputs(), self.posture.slot)
+        else {
             return;
         };
-        let model = b.model.clone();
-        let images = b.images.clone();
-        let slicer = b.slicer.clone();
-        let (t, show) = (self.posture.t, self.posture.show);
+        let (t, seen) = (self.posture.t, self.posture_seen());
         let planes = self.posture_planes(slot);
         let extras = self.posture_extras();
         let progress = Arc::new(Progress::default());
@@ -859,7 +967,7 @@ impl ViewerApp {
             let extras = extras.of(&frame);
             Ok(Live {
                 t,
-                show,
+                show: seen,
                 planes,
                 values,
                 forward: Arc::new(frame.forward),
@@ -872,19 +980,17 @@ impl ViewerApp {
 
     /// Render the exact frame at the slider's time on the full grid.
     fn posture_start_exact(&mut self) {
-        let Some(b) = self.posture.built.as_ref() else {
+        let Some((model, images, show, _)) = self.posture_inputs() else {
             return;
         };
-        let model = b.model.clone();
-        let images = b.images.clone();
-        let (t, show) = (self.posture.t, self.posture.show);
+        let (t, seen) = (self.posture.t, self.posture_seen());
         let extras = self.posture_extras();
         let progress = Arc::new(Progress::default());
         self.posture.exact_job = Some(Job::spawn(progress, move |_p| {
             let frame = model.frame(t);
             let vol = papply::render(&model, &images, &frame, show, &model.grid)?;
             let extras = extras.of(&frame);
-            Ok((t, show, Arc::new(vol), Arc::new(frame.forward), extras))
+            Ok((t, seen, Arc::new(vol), Arc::new(frame.forward), extras))
         }));
     }
 
@@ -897,12 +1003,21 @@ impl ViewerApp {
             return;
         };
         let grid_dims = b.model.grid.dims;
-        let base = b.images[0].clone();
+        let base = match (&self.posture.carried, live.show.1) {
+            (Some(c), true) => c.images[0].clone(),
+            _ => b.images[0].clone(),
+        };
+        // Another image than the one on screen (the carried one or the
+        // first state's): the rest of the volume is the new one's too.
+        let other = self
+            .posture
+            .shown
+            .is_none_or(|(_, seen, _)| seen.1 != live.show.1);
         let Some(study) = self.slots[slot].study.as_mut() else {
             return;
         };
         let mut vol = std::mem::replace(&mut study.volume, base.clone());
-        if vol.dims != grid_dims {
+        if vol.dims != grid_dims || other {
             vol = base;
         }
         papply::write_planes(Arc::make_mut(&mut vol), &live.planes, &live.values);
@@ -922,7 +1037,7 @@ impl ViewerApp {
         forward: &Field,
         extras: &FrameExtras,
         t: f64,
-        show: Show,
+        show: Seen,
         exact: bool,
     ) {
         let Some(slot) = self.posture.slot else {
@@ -948,6 +1063,27 @@ impl ViewerApp {
         let field = (self.posture.overlay != FieldStyle::None)
             .then(|| Arc::new(forward.to_vector_field(Some("posture model".into()))));
         let window_changed = self.posture.shown.is_none_or(|(_, s, _)| s != show);
+        // The carried image's window and modality while it is seen, else
+        // the show's own window and the first state's.
+        let (window, modality, rescale_type) = match (&self.posture.carried, show.1) {
+            (Some(c), true) => {
+                let se = c.source.series.first();
+                (
+                    c.source.default_window,
+                    se.map(|s| s.modality.clone()),
+                    se.map(|s| s.rescale_type.clone()),
+                )
+            }
+            _ => {
+                let se = b.first.series.first();
+                (
+                    show.0.window().unwrap_or(b.first.default_window),
+                    se.map(|s| s.modality.clone()),
+                    se.map(|s| s.rescale_type.clone()),
+                )
+            }
+        };
+        let floor = vol.rescale.min_width();
         let dose_on = self.posture.dose_on;
         let s = &mut self.slots[slot];
         let Some(study) = s.study.as_mut() else {
@@ -1000,10 +1136,13 @@ impl ViewerApp {
         }
         self.struct_gen[slot] += 1;
         if window_changed {
-            let w = show.window().unwrap_or(b.first.default_window);
-            self.series_window[slot] = w;
-            self.window_center[slot] = w.0;
-            self.window_width[slot] = w.1.max(1.0);
+            if let Some(se) = study.series.first_mut() {
+                se.modality = modality.unwrap_or_default();
+                se.rescale_type = rescale_type.unwrap_or_default();
+            }
+            self.series_window[slot] = window;
+            self.window_center[slot] = window.0;
+            self.window_width[slot] = window.1.max(floor);
         }
         self.install_scene_meshes(slot, meshes);
         self.posture.field = field;
@@ -1105,9 +1244,24 @@ impl ViewerApp {
                     if let Some(slot) = self.posture.slot {
                         self.close_posture_workspace(slot);
                     }
+                    // A carried image goes with its first state: laid again
+                    // by the same transform on the new model's states, or
+                    // dropped when the first state is another.
+                    let again = self.posture.carried.take().filter(|c| {
+                        b.first.series.first().map(|s| s.uid.as_str()) == Some(c.first_uid.as_str())
+                    });
+                    self.posture.carried_on &= again.is_some();
                     self.posture.built = Some(b);
                     self.posture.chart = None;
                     self.posture_make_workspace();
+                    if let Some(c) = again {
+                        self.posture_start_carry(
+                            c.source,
+                            false,
+                            wp::CarryAlign::Given(c.to_other),
+                            c.label,
+                        );
+                    }
                 }
                 Err(e) if !progress::is_cancellation(&e) => {
                     self.error = Some(format!("Posture model failed: {e:#}"));
@@ -1122,7 +1276,7 @@ impl ViewerApp {
             &mut self.error,
         ) {
             match res {
-                Ok((show, full, keys)) if show == self.posture.show => {
+                Ok((show, full, keys)) if show == self.posture_seen() => {
                     self.posture.keys = keys;
                     self.posture.keys_show = show;
                     self.posture.keys_full = full;
@@ -1142,7 +1296,7 @@ impl ViewerApp {
         ) {
             match res {
                 Ok((t, show, vol, fwd, extras))
-                    if (t - self.posture.t).abs() < 1e-9 && show == self.posture.show =>
+                    if (t - self.posture.t).abs() < 1e-9 && show == self.posture_seen() =>
                 {
                     self.posture_install(vol, &fwd, &extras, t, show, true);
                 }
@@ -1151,6 +1305,27 @@ impl ViewerApp {
                     self.error = Some(format!("Posture frame failed: {e:#}"));
                 }
                 Err(_) => {}
+            }
+        }
+        if let Some(res) = poll_job(&mut self.posture.carry_job, ctx, "Carry", &mut self.error) {
+            match res {
+                // Laid on the first state of the model on screen, or of
+                // none any more.
+                Ok(c)
+                    if self.posture.built.as_ref().is_some_and(|b| {
+                        b.first.series.first().map(|s| s.uid.as_str()) == Some(c.first_uid.as_str())
+                    }) =>
+                {
+                    self.posture.status = Some(format!("Carried {}: {}", c.label, c.line));
+                    self.posture.carried = Some(c);
+                    self.posture.carried_on = true;
+                    self.posture_refresh();
+                }
+                Ok(_) => {}
+                Err(e) if !progress::is_cancellation(&e) => {
+                    self.error = Some(format!("Carrying the image failed: {e:#}"));
+                }
+                Err(_) => self.posture.status = Some("Cancelled".into()),
             }
         }
         if let Some(res) = poll_job(&mut self.posture.export_job, ctx, "Export", &mut self.error) {
@@ -1187,10 +1362,11 @@ impl ViewerApp {
             match res {
                 Ok(live) => {
                     // Never over the exact frame of the slider's time.
+                    let seen = self.posture_seen();
                     let exact_here = self.posture.shown.is_some_and(|(t, s, exact)| {
-                        exact && s == self.posture.show && (t - self.posture.t).abs() < 1e-9
+                        exact && s == seen && (t - self.posture.t).abs() < 1e-9
                     });
-                    if live.show == self.posture.show && !exact_here {
+                    if live.show == seen && !exact_here {
                         self.posture_install_planes(live);
                     }
                 }
@@ -1203,7 +1379,7 @@ impl ViewerApp {
         if self.posture.slot.is_none() || self.posture.built.is_none() {
             return;
         }
-        let show = self.posture.show;
+        let show = self.posture_seen();
         // Live: the planes at the slider's time, one step at a time.
         if self.posture.live && self.posture.live_job.is_none() {
             let here = self
@@ -1646,6 +1822,9 @@ impl ViewerApp {
         common: &[String],
         open_file: &mut bool,
     ) {
+        let candidates = self.posture_carry_candidates();
+        let mut carry = false;
+        let mut drop_carried = false;
         let (menu, _) = egui::containers::menu::MenuButton::new("⚙ Options")
             .config(
                 egui::containers::menu::MenuConfig::new()
@@ -1745,6 +1924,14 @@ impl ViewerApp {
                     });
                 });
                 ui.separator();
+                ui.menu_button("Carry an image...", |ui| {
+                    self.posture_carry_menu(ui, &candidates, &mut carry, &mut drop_carried);
+                })
+                .response
+                .on_hover_text(
+                    "Another image of the first state's position - an MR, a PET - laid on the first \
+                     state and carried along the path as its own image is",
+                );
                 if enabled_tip_button(ui, ready, "📂 Open model...", "Read a saved model back onto these states, nothing fitted again") {
                     *open_file = true;
                     ui.close();
@@ -1752,8 +1939,303 @@ impl ViewerApp {
             });
         menu.on_hover_text(
             "How the model is built (mode, rigid bodies, residual, lattice, patient only), the \
-             posture parameters, the WEPL beam, and a saved model to open",
+             posture parameters, the WEPL beam, an image to carry along, and a saved model to open",
         );
+        if carry {
+            self.posture_carry();
+        }
+        if drop_carried {
+            if let Some(j) = self.posture.carry_job.take() {
+                j.progress.cancel();
+            }
+            let was = self.posture_seen();
+            self.posture.carried = None;
+            self.posture.carried_on = false;
+            if was.1 {
+                self.posture_refresh();
+            }
+        }
+    }
+
+    /// The image series *Carry an image* offers: every series of the
+    /// workspaces' studies but the states' displayed ones (a supine MR in
+    /// a workspace of its own, or in the first state's study beside its
+    /// CT), with whether the active registration lays it on the first state
+    /// and whether it shares the first state's frame of reference.
+    fn posture_carry_candidates(&self) -> Vec<CarryCandidate> {
+        let first = self.posture.built.as_ref().map(|b| &b.first.volume);
+        let mut out = Vec::new();
+        for slot in self.volume_slot_list() {
+            if self.posture_owns(slot) {
+                continue;
+            }
+            let Some(study) = self.slots.get(slot).and_then(|x| x.study.as_ref()) else {
+                continue;
+            };
+            for (i, se) in study.series.iter().enumerate() {
+                if i == study.active_series && self.posture.states.contains(&slot) {
+                    continue;
+                }
+                out.push(CarryCandidate {
+                    slot,
+                    series: i,
+                    text: format!("{}: {} {}", SLOT_NAMES[slot], se.modality, se.description)
+                        .trim()
+                        .to_string(),
+                    registered: self.posture_carry_registration(slot, i).is_some(),
+                    same_frame: first.is_some_and(|v| {
+                        !se.frame_of_reference_uid.is_empty()
+                            && se.frame_of_reference_uid == v.frame_of_reference_uid
+                    }),
+                });
+            }
+        }
+        out
+    }
+
+    /// The active registration when it lays series `series` of workspace
+    /// `slot` on the model's first state: that state fixed, the series
+    /// moving.
+    fn posture_carry_registration(
+        &self,
+        slot: usize,
+        series: usize,
+    ) -> Option<Arc<crate::registration::Transform3>> {
+        let r = self.registration.as_ref()?;
+        let first = self.posture.built.as_ref()?.first.series.first()?;
+        let moving = self.slots.get(slot)?.study.as_ref()?.series.get(series)?;
+        (r.fixed_uid == first.uid && r.moving_slot == slot && r.moving_uid == moving.uid)
+            .then(|| r.result.transform.clone())
+    }
+
+    /// *Options ▸ Carry an image*: the series, how it is laid, *Carry*; what
+    /// is carried, and *Drop*.
+    fn posture_carry_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        candidates: &[CarryCandidate],
+        carry: &mut bool,
+        drop_carried: &mut bool,
+    ) {
+        ui.weak(
+            "Another image of the first state's position, laid on the first state and carried \
+             along the path as its own image is: Show then has it, and Export writes it at any time",
+        );
+        if self.posture.built.is_none() {
+            ui.weak("Build the model first.");
+        }
+        if candidates.is_empty() {
+            ui.weak(
+                "No other image is open: load it into a workspace of its own, or into the first \
+                 state's study beside its scan",
+            );
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("posture_carry_list")
+            .max_height(220.0)
+            .show(ui, |ui| {
+                for c in candidates {
+                    let on = self.posture.carry_pick == Some((c.slot, c.series));
+                    if ui
+                        .selectable_label(on, c.text.as_str())
+                        .on_hover_text("The image to carry")
+                        .clicked()
+                    {
+                        self.posture.carry_pick = Some((c.slot, c.series));
+                        // Laid the plainest way that holds: the registration
+                        // made for it, the shared frame, else a fit.
+                        self.posture.carry_how = if c.registered {
+                            CarryHow::Registration
+                        } else if c.same_frame {
+                            CarryHow::Scanner
+                        } else {
+                            CarryHow::Rigid
+                        };
+                    }
+                }
+            });
+        let picked = candidates
+            .iter()
+            .find(|c| self.posture.carry_pick == Some((c.slot, c.series)));
+        ui.label("Laid on the first state by");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.posture.carry_how, CarryHow::Rigid, "Rigid fit")
+                .on_hover_text(
+                    "A rigid registration by normalised mutual information, for two modalities \
+                     (an MR onto a CT); seconds",
+                );
+            ui.add_enabled_ui(picked.is_some_and(|c| c.registered), |ui| {
+                ui.selectable_value(
+                    &mut self.posture.carry_how,
+                    CarryHow::Registration,
+                    "The registration",
+                )
+                .on_hover_text("The active registration: the first state fixed, this image moving")
+                .on_disabled_hover_text(
+                    "No active registration has the first state fixed and this image moving",
+                );
+            });
+            ui.selectable_value(
+                &mut self.posture.carry_how,
+                CarryHow::Scanner,
+                "Scanner frame",
+            )
+            .on_hover_text(
+                "As it lies: the image shares the first state's frame of reference (two \
+                     series of one scanner)",
+            );
+        });
+        let ready = self.posture.built.is_some()
+            && picked.is_some()
+            && self.posture.carry_job.is_none()
+            && (self.posture.carry_how != CarryHow::Registration
+                || picked.is_some_and(|c| c.registered));
+        if enabled_tip_button(
+            ui,
+            ready,
+            "Carry",
+            "Lay the image on the first state and carry it along the path; Show then has it as \
+             Carried image",
+        ) {
+            *carry = true;
+            ui.close();
+        }
+        if let Some(c) = &self.posture.carried {
+            ui.separator();
+            ui.label(format!("Carried: {}", c.label));
+            ui.weak(c.line.as_str());
+            if ui
+                .button("Drop the carried image")
+                .on_hover_text("Forget the carried image; Show goes back to the model's images")
+                .clicked()
+            {
+                *drop_carried = true;
+            }
+        }
+    }
+
+    /// Carry the picked series (see [`Self::posture_carry_menu`]).
+    fn posture_carry(&mut self) {
+        let Some((slot, si)) = self.posture.carry_pick else {
+            return;
+        };
+        let Some(study) = self.slots.get(slot).and_then(|x| x.study.as_ref()) else {
+            return;
+        };
+        let Some(series) = study.series.get(si).cloned() else {
+            return;
+        };
+        let displayed = si == study.active_series;
+        let label = format!(
+            "{}: {} {}",
+            SLOT_NAMES[slot], series.modality, series.description
+        )
+        .trim()
+        .to_string();
+        let source = LoadedStudy {
+            meta: study.meta.clone(),
+            series: vec![series],
+            active_series: 0,
+            volume: if displayed {
+                study.volume.clone()
+            } else {
+                LoadedStudy::default().volume
+            },
+            default_window: study.default_window,
+            ..LoadedStudy::default()
+        };
+        let align = match self.posture.carry_how {
+            CarryHow::Rigid => wp::CarryAlign::Rigid,
+            CarryHow::Scanner => wp::CarryAlign::Scanner,
+            CarryHow::Registration => match self.posture_carry_registration(slot, si) {
+                Some(t) => wp::CarryAlign::Given(t),
+                None => {
+                    self.error = Some(
+                        "No active registration has the model's first state fixed and this image \
+                         moving"
+                            .into(),
+                    );
+                    return;
+                }
+            },
+        };
+        self.posture_start_carry(source, !displayed, align, label);
+    }
+
+    /// Lay `source` on the built model's first state on a background job
+    /// (its series' volume read first when `load`), and put it beside the
+    /// states' images for drawing.
+    fn posture_start_carry(
+        &mut self,
+        source: LoadedStudy,
+        load: bool,
+        align: wp::CarryAlign,
+        label: String,
+    ) {
+        let Some(b) = self.posture.built.as_ref() else {
+            return;
+        };
+        if let Some(j) = &self.posture.carry_job {
+            j.progress.cancel();
+        }
+        let images = b.images.clone();
+        let first_uid = b
+            .first
+            .series
+            .first()
+            .map(|s| s.uid.clone())
+            .unwrap_or_default();
+        let analysis_mm = b
+            .model
+            .analysis
+            .spacing
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let progress = Arc::new(Progress::default());
+        progress.set("Carrying the image");
+        self.posture.carry_job = Some(Job::spawn(progress, move |p| {
+            let mut source = source;
+            if load {
+                let series = source
+                    .series
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("the image to carry has no series"))?;
+                let (v, w, _) = loader::load_series_volume(&series, p)?;
+                source.volume = Arc::new(v);
+                source.default_window = w;
+            }
+            let (to_other, line) =
+                wp::carry_alignment(&images[0], &source.volume, &align, analysis_mm, p)?;
+            p.set("Laying the image on the first state");
+            let mut on_first =
+                papply::resample(&source.volume, &images[0].grid(), |x| to_other.map(x));
+            on_first.frame_of_reference_uid = images[0].frame_of_reference_uid.clone();
+            let mut images = images;
+            images[0] = Arc::new(on_first);
+            p.set("Uploading the carried image for the live slices");
+            let (slicer, _) = make_slicer(&images);
+            Ok(Carried {
+                label,
+                source,
+                to_other,
+                images,
+                slicer,
+                line,
+                first_uid,
+            })
+        }));
+    }
+
+    /// What is seen changed (the carried image came or went): every frame
+    /// on screen is rendered again.
+    fn posture_refresh(&mut self) {
+        self.posture.shown = None;
+        self.posture.keys.clear();
+        if !self.posture.live {
+            self.posture_start_keys();
+        }
     }
 
     /// The three planes, the 3D scene and the chart of the model workspace.
@@ -1881,19 +2363,53 @@ impl ViewerApp {
             Some(p) => format!("t {:.2} ({p:.1})", self.posture.t),
             None => format!("t {:.2}", self.posture.t),
         });
-        let before = self.posture.show;
+        let before = self.posture_seen();
+        let carried = self.posture.carried.as_ref().map(|c| c.label.clone());
         egui::ComboBox::from_id_salt("posture_show")
-            .selected_text(self.posture.show.label())
+            .selected_text(if before.1 {
+                CARRIED_SHOW
+            } else {
+                self.posture.show.label()
+            })
             .width(130.0)
             .show_ui(ui, |ui| {
                 for s in Show::ALL {
-                    ui.selectable_value(&mut self.posture.show, s, s.label())
-                        .on_hover_text(s.hint());
+                    let on = !before.1 && self.posture.show == s;
+                    if ui
+                        .selectable_label(on, s.label())
+                        .on_hover_text(s.hint())
+                        .clicked()
+                    {
+                        self.posture.show = s;
+                        self.posture.carried_on = false;
+                    }
                 }
+                ui.separator();
+                ui.add_enabled_ui(carried.is_some(), |ui| {
+                    if ui
+                        .selectable_label(before.1, CARRIED_SHOW)
+                        .on_hover_text(match &carried {
+                            Some(l) => format!(
+                                "{l}, laid on the first state and carried along the path as the \
+                                 first state's own image is: only the geometry, not what the other \
+                                 position does to its values"
+                            ),
+                            None => "Carry one first: Options, Carry an image".into(),
+                        })
+                        .on_disabled_hover_text("Carry one first: Options, Carry an image")
+                        .clicked()
+                    {
+                        self.posture.carried_on = true;
+                    }
+                });
             })
             .response
-            .on_hover_text(self.posture.show.hint());
-        if self.posture.show != before {
+            .on_hover_text(if before.1 {
+                "The carried image, moved forward along the path"
+            } else {
+                self.posture.show.hint()
+            });
+        if self.posture_seen() != before {
             self.posture.keys.clear();
             if !self.posture.live {
                 self.posture_start_keys();
@@ -2228,7 +2744,11 @@ impl ViewerApp {
                     "{} frames at {:.1} fps (Display's), {}, the structures outlined{}{}",
                     self.posture.frames.clamp(2, 200),
                     self.posture.fps,
-                    self.posture.show.label(),
+                    if self.posture_seen().1 {
+                        CARRIED_SHOW
+                    } else {
+                        self.posture.show.label()
+                    },
                     if self.posture.wash {
                         ", with the Jacobian wash"
                     } else {
@@ -2320,14 +2840,18 @@ impl ViewerApp {
             _ => self.posture.lower_rect,
         }
         .map(|s| s.x / s.y.max(1.0));
+        let Some((model, images, show, slicer)) = self.posture_inputs() else {
+            return;
+        };
         let params = pfilm::FilmParams {
             views,
             slices,
             frames: self.posture.frames.clamp(2, 200),
             fps: self.posture.fps,
             bounce: self.posture.gif_bounce,
-            show: self.posture.show,
-            window: (self.window_center[slot], self.window_width[slot]),
+            show,
+            // The film windows the stored values, as the views do.
+            window: self.window_raw_of(slot),
             width: self.posture.gif_width,
             cell_aspect: self.posture.pane_aspect,
             scene_aspect,
@@ -2335,9 +2859,6 @@ impl ViewerApp {
             wash: self.posture.wash,
             field: self.posture.gif_field.then(|| self.posture_film_field()),
         };
-        let model = b.model.clone();
-        let images = b.images.clone();
-        let slicer = b.slicer.clone();
         self.posture.gif_status = None;
         let progress = Arc::new(Progress::default());
         progress.set("Writing the GIF");
@@ -2354,6 +2875,75 @@ impl ViewerApp {
             )
             .map(|s| (dest, s))
         }));
+    }
+
+    /// *Export ▸ Carried image at t*: the carried image at the slider's time
+    /// as a derived series of its own modality. At a state (a scan, not a
+    /// prediction) it is laid in that state's own coordinates and written
+    /// into its study, so it lies on that scan
+    /// ([`crate::workflow::posture::carry_to_state`]); between the states,
+    /// in the anchor frame into the first state's
+    /// ([`crate::workflow::posture::carry_to_time`]).
+    fn posture_export_carried(&mut self) {
+        let (Some(b), Some(c)) = (self.posture.built.as_ref(), self.posture.carried.as_ref())
+        else {
+            return;
+        };
+        let model = b.model.clone();
+        let t = self.posture.t;
+        let k = t.round();
+        let state = ((t - k).abs() < 1e-6 && !wp::is_predicted(&model))
+            .then_some(k as usize)
+            .filter(|&k| k < b.studies.len());
+        let target = state
+            .and_then(|k| b.studies.get(k).cloned())
+            .unwrap_or_else(|| b.first.clone());
+        let when = match state {
+            Some(k) => model.states[k].label.clone(),
+            None => match model.param_at(t) {
+                Some(v) => format!("t = {t:.2} ({v:.1})"),
+                None => format!("t = {t:.2}"),
+            },
+        };
+        let (source, to_other) = (c.source.clone(), c.to_other.clone());
+        let modality = source
+            .series
+            .first()
+            .map(|s| s.modality.clone())
+            .unwrap_or_default();
+        self.ask_folder("Folder for the carried image", move |app, dir| {
+            let progress = Arc::new(Progress::default());
+            app.posture.export_job = Some(Job::spawn(progress, move |p| {
+                p.set(format!("Carrying the {modality} to {when}"));
+                let for_uid = target.volume.frame_of_reference_uid.clone();
+                let vol = match state {
+                    Some(k) => wp::carry_to_state(&model, &source.volume, &to_other, k, &for_uid)?,
+                    None => wp::carry_to_time(&model, &source.volume, &to_other, t, &for_uid)?,
+                };
+                let caveat = if wp::is_predicted(&model) {
+                    wp::PREDICTION_CAVEAT
+                } else {
+                    wp::CAVEAT
+                };
+                let e = wp::export_carried(
+                    &vol,
+                    &target,
+                    &source,
+                    &format!("Posture model: {modality} at {when}"),
+                    &format!(
+                        "{modality} of the first position carried along the posture model to \
+                         {when}; {caveat}"
+                    ),
+                    &dir,
+                    p,
+                )?;
+                Ok(format!(
+                    "{modality} at {when}: {} images written to {}",
+                    e.image_files.len(),
+                    dir.display()
+                ))
+            }));
+        });
     }
 
     /// The states that lack structures another has, and the automatic run
@@ -2476,6 +3066,15 @@ impl ViewerApp {
         if let Some(s) = &self.posture.status {
             ui.weak(s.as_str());
         }
+        if let Some(j) = &self.posture.carry_job {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(j.progress.get());
+                if ui.small_button("Cancel").clicked() {
+                    j.progress.cancel();
+                }
+            });
+        }
         let Some(b) = self.posture.built.as_ref() else {
             ui.label("No model yet.");
             ui.weak(CAVEAT_LINE);
@@ -2521,6 +3120,7 @@ impl ViewerApp {
         });
         // ---- what it writes ----
         let busy = self.posture.export_job.is_some();
+        let carried = self.posture.carried.is_some();
         let mut act: Option<u8> = None;
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!busy, |ui| {
@@ -2548,8 +3148,25 @@ impl ViewerApp {
                             ui.close();
                         }
                     }
+                    if ui
+                        .add_enabled(carried, egui::Button::new("Carried image at t (DICOM)..."))
+                        .on_hover_text(
+                            "The carried image at the slider's time as a derived series of its own \
+                             modality (an MR stays an MR): at a state, into that state's study and \
+                             frame of reference, on its scan; between the states, into the first \
+                             state's",
+                        )
+                        .on_disabled_hover_text("Carry an image first: Options, Carry an image")
+                        .clicked()
+                    {
+                        act = Some(4);
+                        ui.close();
+                    }
                 });
-                menu.on_hover_text("Write the tables, the model, the deformation or the image at this time");
+                menu.on_hover_text(
+                    "Write the tables, the model, the deformation, or the image or the carried image \
+                     at this time",
+                );
             });
         });
         let Some(b) = self.posture.built.as_ref() else {
@@ -2626,6 +3243,7 @@ impl ViewerApp {
                     }));
                 });
             }
+            Some(4) => self.posture_export_carried(),
             _ => {}
         }
         ui.separator();
@@ -2635,6 +3253,9 @@ impl ViewerApp {
             .show(ui, |ui| self.posture_table(ui));
     }
 }
+
+/// *Show*'s entry for the carried image.
+const CARRIED_SHOW: &str = "Carried image";
 
 /// What the model is, said once under its verdict and on the empty window.
 const CAVEAT_LINE: &str = "An interpolation between what was scanned: for looking at and \

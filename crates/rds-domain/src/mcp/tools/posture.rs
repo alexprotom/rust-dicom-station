@@ -132,9 +132,33 @@ pub struct PostureArgs {
     /// read from the files). Omitted: the folder's name.
     #[serde(default)]
     pub label: Option<String>,
+    /// Only these structures' rows in the answer (and the bodies and joints
+    /// among them): names or patterns with `*` and `?`, case ignored. The
+    /// model is built from every structure all the same; empty: every row.
+    #[serde(default)]
+    pub structures: Vec<String>,
+    /// Another image of the first state's position to carry along the path
+    /// (a dataset handle: an MR of the first posture, say): kept with the
+    /// model for render_view (`show: carried`), and with `write` and
+    /// `export_t` written at that time as DICOM of its own modality (at the
+    /// last state: into the last scan's study and frame, on its own grid).
+    #[serde(default)]
+    pub carry: Option<String>,
+    /// With `carry`: its series number (default: the displayed one).
+    #[serde(default)]
+    pub carry_series: Option<u32>,
+    /// With `carry`: a registration handle (register, register_structures)
+    /// with the first state's displayed series fixed and the image moving,
+    /// which lays it on the first state. Omitted: `carry_align`.
+    #[serde(default)]
+    pub carry_registration: Option<String>,
+    /// With `carry` and no registration: `rigid` (mutual information, the
+    /// default) or `scanner` (the two share a frame of reference).
+    #[serde(default)]
+    pub carry_align: Option<String>,
 }
 
-fn full_detail(d: Option<&str>) -> Result<bool> {
+pub(super) fn full_detail(d: Option<&str>) -> Result<bool> {
     match d {
         None | Some("summary") => Ok(false),
         Some("full") => Ok(true),
@@ -178,6 +202,15 @@ pub fn build_posture_model(core: &mut Core, a: PostureArgs, p: &Progress) -> Res
         ..PostureRequest::default()
     };
     let full = full_detail(a.detail.as_deref())?;
+    if a.export_t.is_some() && !a.write {
+        bail!("export_t writes the image at that time: ask for write too");
+    }
+    if a.carry.is_none()
+        && (a.carry_series.is_some() || a.carry_registration.is_some() || a.carry_align.is_some())
+    {
+        bail!("carry_series, carry_registration and carry_align go with carry (a dataset)");
+    }
+    let not_hu = super::posture_handle::not_hounsfield(core, &a.datasets)?;
     let outcome = {
         let mut states = Vec::with_capacity(a.datasets.len());
         for (i, id) in a.datasets.iter().enumerate() {
@@ -192,9 +225,19 @@ pub fn build_posture_model(core: &mut Core, a: PostureArgs, p: &Progress) -> Res
         wp::build(&states, &req, p)?
     };
     let mut out = report(&outcome, full);
-    if a.export_t.is_some() && !a.write {
-        bail!("export_t writes the image at that time: ask for write too");
-    }
+    let carried = match &a.carry {
+        Some(c) => Some(super::posture_handle::lay_carried(
+            core,
+            &a.datasets[0],
+            c,
+            a.carry_series,
+            a.carry_registration.as_deref(),
+            a.carry_align.as_deref(),
+            req.analysis_mm,
+            p,
+        )?),
+        None => None,
+    };
     if a.write || a.sample {
         let name = a
             .folder
@@ -218,6 +261,18 @@ pub fn build_posture_model(core: &mut Core, a: PostureArgs, p: &Progress) -> Res
         )?;
         if let Some(f) = frame {
             out["frame"] = f;
+        }
+        if let (Some(c), Some(t)) = (&carried, a.export_t) {
+            out["carried_frame"] = super::posture_handle::export_carried_at(
+                core,
+                &a.datasets,
+                &outcome.model,
+                c,
+                t,
+                &dir.join("carried"),
+                p,
+            )?;
+            files.push("carried/".into());
         }
         if a.sample {
             let mut s = outcome
@@ -248,6 +303,16 @@ pub fn build_posture_model(core: &mut Core, a: PostureArgs, p: &Progress) -> Res
         out["folder"] = json!(dir.to_string_lossy());
         out["files"] = json!(files);
     }
+    super::posture_handle::finish(
+        core,
+        &mut out,
+        &a.datasets,
+        outcome,
+        req.analysis_mm,
+        carried,
+        &a.structures,
+        not_hu,
+    )?;
     Ok(out)
 }
 
@@ -265,9 +330,44 @@ fn wepl(gantry: Option<f64>, couch: Option<f64>) -> Option<wp::WeplBeam> {
     })
 }
 
+/// The anatomical posture parameters of the tables
+/// ([`crate::posture::anatomy`]): per parameter each state's value and the
+/// change from the first, and with `full` the path's last value and each
+/// bone's frame.
+fn anatomy_json(t: &crate::posture::measure::Tables, full: bool) -> Option<Value> {
+    let a = t.anatomy.as_ref()?;
+    let r2 = |v: Option<f64>| v.filter(|x| x.is_finite()).map(round2);
+    let mut v = json!({
+        "parameters": a.rows.iter().map(|r| {
+            let mut row = json!({
+                "parameter": r.param.key(),
+                "per_state_deg": r.per_state.iter().map(|x| r2(*x)).collect::<Vec<_>>(),
+                "change_deg": r2(r.whole_change()),
+            });
+            if full {
+                row["path_end_deg"] = json!(r2(r.at.last().copied()));
+                row["definition"] = json!(r.param.hint());
+            }
+            row
+        }).collect::<Vec<_>>(),
+    });
+    if full {
+        v["frames"] = json!(a
+            .frames
+            .iter()
+            .map(|f| json!({
+                "bone": clean_text(&f.name),
+                "frame": f.method,
+                "note": f.note,
+            }))
+            .collect::<Vec<_>>());
+    }
+    Some(v)
+}
+
 /// The tables of a model as the client reads them: a summary, or every
 /// column.
-fn report(outcome: &PostureOutcome, full: bool) -> Value {
+pub(super) fn report(outcome: &PostureOutcome, full: bool) -> Value {
     let t = &outcome.tables;
     let verdict = t.verdict();
     let verdict_json = json!({
@@ -299,7 +399,9 @@ fn report(outcome: &PostureOutcome, full: bool) -> Value {
             "joints": t.joints.iter().map(|j| json!({
                 "joint": clean_text(&j.name),
                 "angles_deg_rl_ap_si": j.at.last().copied().unwrap_or_default().map(round2),
+                "angles_deg_own_frame_xyz": j.at_anatomical.last().map(|v| v.map(round2)),
             })).collect::<Vec<_>>(),
+            "anatomy": anatomy_json(t, false),
             "structures": t.structures.iter().map(|s| json!({
                 "structure": clean_text(&s.name),
                 "used_in_fit": s.used,
@@ -380,7 +482,10 @@ fn report(outcome: &PostureOutcome, full: bool) -> Value {
         "first": clean_text(&j.first),
         "second": clean_text(&j.second),
         "angles_deg_rl_ap_si": j.at.last().copied().unwrap_or_default().map(round2),
+        "angles_deg_own_frame_xyz": j.at_anatomical.last().map(|v| v.map(round2)),
+        "own_frame": j.frame,
     })).collect::<Vec<_>>(),
+    "anatomy": anatomy_json(t, true),
     "model": {
         "mode": t.model.mode.key(),
         "anchor": clean_text(&t.model.anchor),
@@ -775,6 +880,25 @@ pub struct PredictArgs {
     /// left out of the template, this is how close a predicted CT comes.
     #[serde(default)]
     pub truth: Option<String>,
+    /// Lay the predicted state in the second scanner's frame: the root
+    /// bone turned about its centroid as the cohort's root stands in its
+    /// second scans (a seated pelvis tilted back), the predicted image on
+    /// a grid of its own under a Frame of Reference of its own. Default:
+    /// the first scan's frame, the root where it was.
+    #[serde(default)]
+    pub scanner_frame: bool,
+    /// Read the template's relations in the bones' anatomical frames (the
+    /// pelvic plane, endplates, the femoral shaft) where its samples keep
+    /// them, rather than in the first scan's patient axes (the default).
+    #[serde(default)]
+    pub frames: bool,
+    /// Scale the template by a posture parameter rather than take its
+    /// median: [key, change], the key a measure_posture_angles parameter
+    /// (`hip_flexion_l`, `pelvic_tilt`, ...) or `posture` (the parameter
+    /// typed for the states), the change the one to predict. Only the
+    /// template's patients that carry the parameter are used.
+    #[serde(default)]
+    pub scale: Option<(String, f64)>,
 }
 
 pub fn predict_posture(core: &mut Core, a: PredictArgs, p: &Progress) -> Result<Value> {
@@ -801,7 +925,13 @@ pub fn predict_posture(core: &mut Core, a: PredictArgs, p: &Progress) -> Result<
             structure_set: None,
             posture: None,
         };
-        wp::predict(&state, &t, &req, a.organs.unwrap_or(true), p)?
+        let opts = wp::PredictOptions {
+            organs: a.organs.unwrap_or(true),
+            scanner_frame: a.scanner_frame,
+            frames: a.frames,
+            scale: a.scale.clone(),
+        };
+        wp::predict_with(&state, &t, &req, &opts, p)?
     };
     let mut out = report(&outcome, full);
     if let Some(truth) = &a.truth {
@@ -835,14 +965,18 @@ pub fn predict_posture(core: &mut Core, a: PredictArgs, p: &Progress) -> Result<
             .folder
             .clone()
             .unwrap_or_else(|| format!("posture-predicted-{}", a.dataset));
-        // The predicted state is the scan moved: it keeps the scan's frame.
-        let own_for = core
-            .session
-            .dataset(&a.dataset)?
-            .study
-            .volume
-            .frame_of_reference_uid
-            .clone();
+        // The predicted state is the scan moved: it keeps the scan's frame,
+        // or in the second scanner has one of its own.
+        let own_for = match outcome.images.get(1).filter(|_| a.scanner_frame) {
+            Some(v) => v.frame_of_reference_uid.clone(),
+            None => core
+                .session
+                .dataset(&a.dataset)?
+                .study
+                .volume
+                .frame_of_reference_uid
+                .clone(),
+        };
         let (dir, files, frame) =
             write_files(core, &outcome, &name, &a.dataset, &own_for, a.export_t, p)?;
         if let Some(mut f) = frame {
@@ -852,6 +986,18 @@ pub fn predict_posture(core: &mut Core, a: PredictArgs, p: &Progress) -> Result<
         out["folder"] = json!(dir.to_string_lossy());
         out["files"] = json!(files);
     }
+    let datasets = [a.dataset.clone()];
+    let not_hu = super::posture_handle::not_hounsfield(core, &datasets)?;
+    super::posture_handle::finish(
+        core,
+        &mut out,
+        &datasets,
+        outcome,
+        req.analysis_mm,
+        None,
+        &[],
+        not_hu,
+    )?;
     Ok(out)
 }
 
@@ -936,4 +1082,96 @@ fn template_path(core: &Core, given: &str) -> Result<PathBuf> {
             )
         }
     }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnglesArgs {
+    /// The states, in order: dataset handles (each its displayed series
+    /// and the structure set drawn on it, its bones contoured). One or
+    /// more; the change is from the first.
+    pub datasets: Vec<String>,
+    /// The grid the bones are read on, mm (2).
+    #[serde(default)]
+    pub analysis_mm: Option<f64>,
+    /// `summary` (the default: the parameters) or `full` (also each bone's
+    /// frame, how it was found, its landmarks' count, and each
+    /// parameter's definition).
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// The anatomical posture parameters of each dataset from its own bone
+/// contours ([`crate::posture::anatomy`]), no model built: numbers and
+/// bone names only.
+pub fn measure_posture_angles(core: &mut Core, a: AnglesArgs, p: &Progress) -> Result<Value> {
+    use crate::posture::anatomy::Param;
+    if a.datasets.is_empty() {
+        bail!("give at least one dataset");
+    }
+    let full = full_detail(a.detail.as_deref())?;
+    let mm = a.analysis_mm.unwrap_or(2.0).clamp(0.5, 10.0);
+    let mut per: Vec<Vec<(Param, Option<f64>)>> = Vec::new();
+    let mut states = Vec::new();
+    for (i, id) in a.datasets.iter().enumerate() {
+        crate::progress::ProgressSink::report(
+            p,
+            i as f32 / a.datasets.len() as f32,
+            &format!("Reading the bones of {id}"),
+        );
+        let ds = core.session.dataset(id)?;
+        let state = StateInput {
+            label: id.clone(),
+            study: &ds.study,
+            structure_set: None,
+            posture: None,
+        };
+        let (frames, params) = wp::study_anatomy(&state, mm, p)?;
+        let mut st = json!({
+            "dataset": id,
+            "bones_with_an_anatomical_frame": frames
+                .iter()
+                .filter(|f| f.kind != crate::posture::anatomy::Kind::Principal)
+                .count(),
+        });
+        if full {
+            st["frames"] = json!(frames
+                .iter()
+                .map(|f| json!({
+                    "bone": clean_text(&f.name),
+                    "frame": f.kind.method(),
+                    "note": f.note,
+                    "landmarks": f.landmarks.len(),
+                }))
+                .collect::<Vec<_>>());
+        }
+        states.push(st);
+        per.push(params);
+    }
+    let r2 = |v: Option<f64>| v.filter(|x| x.is_finite()).map(round2);
+    let rows: Vec<Value> = Param::ALL
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| per.iter().any(|v| v[*i].1.is_some()))
+        .map(|(i, prm)| {
+            let vals: Vec<Option<f64>> = per.iter().map(|v| v[i].1).collect();
+            let change: Vec<Option<f64>> = vals.iter().map(|x| Some((*x)? - vals[0]?)).collect();
+            let mut row = json!({
+                "parameter": prm.key(),
+                "label": prm.label(),
+                "per_state_deg": vals.iter().map(|x| r2(*x)).collect::<Vec<_>>(),
+                "change_from_first_deg": change.iter().map(|x| r2(*x)).collect::<Vec<_>>(),
+            });
+            if full {
+                row["definition"] = json!(prm.hint());
+            }
+            row
+        })
+        .collect();
+    Ok(json!({
+        "states": states,
+        "parameters": rows,
+        "conventions": "degrees, each state in its own scanner's patient axes (LPS), sagittal angles from superior towards anterior; a supine scan's against the table, an upright one's against gravity",
+        "caveat": "read from automatic or drawn bone contours: as good as they are; radiographic angles in the scanner's sagittal plane",
+    }))
 }

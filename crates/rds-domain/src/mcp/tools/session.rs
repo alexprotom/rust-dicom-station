@@ -193,9 +193,20 @@ pub fn describe(ds: &Dataset) -> Value {
             if let Some(g) = in_group(&s.uid) {
                 v["fourd_group"] = json!(clean_text(&g));
             }
+            let unit = s.unit();
+            if !unit.is_empty() {
+                v["unit"] = json!(clean_text(unit));
+            }
+            v["hounsfield"] = json!(s.hounsfield());
             if i == st.active_series && st.has_volume() {
                 v["dims"] = json!(st.volume.dims);
                 v["spacing_mm"] = json!(st.volume.spacing);
+                // The values present, through the series' rescale: RSP to
+                // its thousandths, HU whole.
+                let (lo, hi) = st.volume.value_range();
+                let d = st.volume.rescale.decimals() as i32;
+                let r = |x: f64| (x * 10f64.powi(d)).round() / 10f64.powi(d);
+                v["value_range"] = json!([r(lo), r(hi)]);
             }
             v
         })
@@ -501,6 +512,7 @@ pub fn describe_session(core: &mut Core, _a: NoArgs, _p: &Progress) -> Result<Va
         "group_registrations": s.group_registrations.iter().map(|g| json!({"greg": g.id, "dataset": g.dataset, "group": clean_text(&g.group_name), "phases": g.phases.len()})).collect::<Vec<_>>(),
         "runs": s.runs.iter().map(|r| json!({"run": r.id, "dataset": r.dataset})).collect::<Vec<_>>(),
         "setups": s.setups.iter().map(|x| json!({"setup": x.id, "dataset": x.dataset, "method": x.result.method.key()})).collect::<Vec<_>>(),
+        "postures": s.postures.iter().map(super::posture_handle::describe).collect::<Vec<_>>(),
         "phi_policy": s.config.phi_policy.label(),
         "roots": s.config.roots.len(),
         "output_configured": s.config.output_dir.is_some(),
@@ -509,6 +521,30 @@ pub fn describe_session(core: &mut Core, _a: NoArgs, _p: &Progress) -> Result<Va
         "resident_mb": bytes / (1024 * 1024),
         "identifying_values_known": s.redactor.read().expect("redactor lock").known_values(),
     }))
+}
+
+/// Refuse a series whose values are not Hounsfield units for a tool that
+/// thresholds or converts in HU: a proton CT in RSP, a CT in electron
+/// density, a PET. `what` says what the tool would do with them.
+pub fn require_hounsfield(ds: &Dataset, series: usize, what: &str) -> Result<()> {
+    let Some(s) = ds.study.series.get(series) else {
+        return Ok(());
+    };
+    if s.hounsfield() {
+        return Ok(());
+    }
+    let unit = s.unit();
+    bail!(
+        "series {} of {} is {}{}, not Hounsfield units: {what}",
+        series + 1,
+        ds.id,
+        clean_text(s.modality.trim()),
+        if unit.is_empty() {
+            String::new()
+        } else {
+            format!(" in {}", clean_text(unit))
+        }
+    )
 }
 
 /// One decimal, for volumes in cm³.

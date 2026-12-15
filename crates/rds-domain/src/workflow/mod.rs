@@ -21,6 +21,7 @@ pub mod group;
 pub mod motion;
 pub mod params;
 pub mod posture;
+pub mod posture_mr;
 pub mod select;
 pub mod session;
 
