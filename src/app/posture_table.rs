@@ -1,8 +1,11 @@
 //! The posture window's table and chart ([`crate::posture::measure`]).
 //!
-//! Four folds - States, Structures, Bones and joints, Model - each an
-//! `egui::Grid`, every number in the anchor frame and in patient
-//! directions. The time-dependent columns follow the slider: they read the
+//! Five folds - States, Structures, Bones and joints, Anatomical angles,
+//! Model - each an `egui::Grid`, every number in the anchor frame and in
+//! patient directions but the anatomical angles, which are read in each
+//! bone's own frame ([`crate::posture::anatomy`]: pelvic tilt, sacral
+//! slope, lordosis, kyphosis, the hips; per state as contoured, in that
+//! state's scanner axes, and along the path at the slider's time). The time-dependent columns follow the slider: they read the
 //! sampled times of [`crate::posture::measure::Tables`] interpolated at the
 //! slider's time ([`crate::posture::measure::lerp_at`]), "from the first
 //! state to here". A click on a structure's or body's name focuses it (its
@@ -327,6 +330,55 @@ impl ViewerApp {
                     });
                 }
             });
+
+        // ---- Anatomical angles ----
+        let (head, rows) = crate::posture::anatomy::fold_rows(tb, t);
+        if !head.is_empty() {
+            let anatomy = tb.anatomy.as_ref();
+            egui::CollapsingHeader::new("Anatomical angles")
+                .id_salt("posture_anatomy")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.weak(
+                        "Read in each bone's own frame, found on its contour: per state as \
+                         contoured, in that state's scanner axes (a supine scan's against the \
+                         table, an upright one's against gravity); along the path, the first \
+                         state's frames moved, at the slider's time.",
+                    );
+                    if let Some(a) = anatomy.filter(|a| !a.frames.is_empty()) {
+                        ui.weak(format!(
+                            "Frames: {}",
+                            a.frames
+                                .iter()
+                                .map(|f| format!("{} ({})", f.name, f.method))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    egui::Grid::new("posture_anatomy_grid")
+                        .striped(true)
+                        .num_columns(head.len())
+                        .show(ui, |ui| {
+                            for h in &head {
+                                ui.strong(h);
+                            }
+                            ui.end_row();
+                            for (i, row) in rows.iter().enumerate() {
+                                // The parameters come first, in the
+                                // anatomical block's order: each its hint.
+                                let hint =
+                                    anatomy.and_then(|a| a.rows.get(i)).map(|r| r.param.hint());
+                                for (c, cell) in row.iter().enumerate() {
+                                    let r = ui.label(cell.as_str());
+                                    if let (0, Some(h)) = (c, hint) {
+                                        r.on_hover_text(h);
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+        }
 
         // ---- Model ----
         egui::CollapsingHeader::new("Model")

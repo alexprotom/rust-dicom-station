@@ -83,6 +83,51 @@ pub struct Setup {
     pub result: crate::setup::SetupResult,
 }
 
+/// Another image of a posture model's first position (an MR of the
+/// supine patient), laid on the first state, carried along the path
+/// wherever the model is drawn or written.
+pub struct CarriedImage {
+    /// The dataset and series it came from.
+    pub dataset: String,
+    pub series: usize,
+    pub image: Arc<Volume>,
+    /// The first state's patient coordinates to the image's.
+    pub to_other: Arc<Transform3>,
+    /// How it was laid (mutual information, a registration, the scanner).
+    pub laid: String,
+    pub modality: String,
+    /// What its values are in (`HU`, `RSP`; empty for an MR's own numbers).
+    pub unit: String,
+    /// Its own window, in its values.
+    pub window: (f32, f32),
+}
+
+/// A posture model kept between calls (`build_posture_model`,
+/// `predict_posture`), for the frames, points, pictures and carries of the
+/// `posture_*` tools and `render_view`.
+pub struct PostureHandle {
+    pub id: String,
+    /// The datasets of its states, in order; a prediction has one (its
+    /// second state is the first moved).
+    pub datasets: Vec<String>,
+    pub outcome: crate::workflow::posture::PostureOutcome,
+    /// The first state's structure set (the one drawn on its displayed
+    /// series, else its first), for outlines and for carrying.
+    pub first_set: Option<crate::rtstruct::StructureSet>,
+    /// The first state's displayed image as scanned: the geometry the
+    /// outlines are tested in, and what another image is laid onto.
+    pub first_volume: Arc<Volume>,
+    /// The first state's window, in its values, and what they are in.
+    pub window: (f32, f32),
+    pub unit: String,
+    pub analysis_mm: f64,
+    pub carried: Option<CarriedImage>,
+}
+
+/// Posture models kept at once; past it the oldest is let go (each holds
+/// the states' images).
+pub const MAX_POSTURES: usize = 4;
+
 /// A finished motion analysis.
 pub struct Run {
     pub id: String,
@@ -99,6 +144,7 @@ pub struct Session {
     pub group_registrations: Vec<GroupRegistration>,
     pub setups: Vec<Setup>,
     pub runs: Vec<Run>,
+    pub postures: Vec<PostureHandle>,
     /// Volumes read so far - of every dataset, the 4D pipelines' phases
     /// included - under the configured budget (`volume_cache_mb`). The
     /// same cache a workflow run keeps (`workflow::session`).
@@ -142,6 +188,7 @@ impl Session {
             group_registrations: Vec::new(),
             setups: Vec::new(),
             runs: Vec::new(),
+            postures: Vec::new(),
             pyramids: Default::default(),
             counters: HashMap::new(),
             out_dir: None,
@@ -360,6 +407,45 @@ impl Session {
             .iter()
             .find(|s| s.id == id)
             .ok_or_else(|| anyhow!("no setup '{id}'"))
+    }
+
+    pub fn posture(&self, id: &str) -> Result<&PostureHandle> {
+        self.postures.iter().find(|m| m.id == id).ok_or_else(|| {
+            let open: Vec<&str> = self.postures.iter().map(|m| m.id.as_str()).collect();
+            anyhow!(
+                "no posture model '{id}' (open: {})",
+                if open.is_empty() {
+                    "none".to_string()
+                } else {
+                    open.join(", ")
+                }
+            )
+        })
+    }
+
+    pub fn posture_mut(&mut self, id: &str) -> Result<&mut PostureHandle> {
+        let known = self.postures.iter().any(|m| m.id == id);
+        if !known {
+            self.posture(id)?;
+        }
+        Ok(self
+            .postures
+            .iter_mut()
+            .find(|m| m.id == id)
+            .expect("just checked"))
+    }
+
+    /// Keep a posture model under a new handle (`posture1`); past
+    /// [`MAX_POSTURES`] the oldest is let go. Returns the handle and the one
+    /// let go, if any.
+    pub fn add_posture(
+        &mut self,
+        make: impl FnOnce(String) -> PostureHandle,
+    ) -> (String, Option<String>) {
+        let id = self.mint("posture");
+        let dropped = (self.postures.len() >= MAX_POSTURES).then(|| self.postures.remove(0).id);
+        self.postures.push(make(id.clone()));
+        (id, dropped)
     }
 
     pub fn run(&self, id: &str) -> Result<&Run> {

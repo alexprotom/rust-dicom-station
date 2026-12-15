@@ -122,6 +122,13 @@ pub fn segment_organs(core: &mut Core, a: OrgansArgs, p: &Progress) -> Result<Va
     let ds = core.session.dataset(&a.dataset)?;
     let series = core.session.series_index(ds, a.series)?;
     let modality = ds.study.series[series].modality.clone();
+    if modality.trim().eq_ignore_ascii_case("CT") {
+        super::session::require_hounsfield(
+            ds,
+            series,
+            "the CT models were trained on Hounsfield units and would read these values as HU",
+        )?;
+    }
     let volume = core.session.volume(&a.dataset, series, p)?;
     let opts = zoo::RunOptions {
         device: core.session.config.device_pref(),
@@ -252,6 +259,13 @@ pub fn segment_body(core: &mut Core, a: BodyArgs, p: &Progress) -> Result<Value>
     let ds = core.session.dataset(&a.dataset)?;
     let series = core.session.series_index(ds, a.series)?;
     let modality = ds.study.series[series].modality.clone();
+    if !modality.trim().eq_ignore_ascii_case("MR") {
+        super::session::require_hounsfield(
+            ds,
+            series,
+            "the outline of a CT is found by a threshold at -300 HU (an MR has its own method)",
+        )?;
+    }
     let mut params = bodymask::BodyParams::for_modality(&modality);
     params.method = crate::workflow::params::BodyMethod::from_name(&a.method)?.method();
     params.device = core.session.config.device_pref();

@@ -241,10 +241,12 @@ pub enum Kind {
     SynthesizeCt,
     EvaluateSct,
     Posture,
+    PredictPosture,
+    PostureSample,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 32] = [
+    pub const ALL: [Kind; 34] = [
         Kind::LoadFolder,
         Kind::LoadFolders,
         Kind::LoadFromArchive,
@@ -277,6 +279,8 @@ impl Kind {
         Kind::SynthesizeCt,
         Kind::EvaluateSct,
         Kind::Posture,
+        Kind::PredictPosture,
+        Kind::PostureSample,
     ];
 
     pub fn info(self) -> &'static KindInfo {
@@ -604,6 +608,31 @@ impl Kind {
                 ends_a_branch: false,
                 writes: false,
             },
+            Kind::PredictPosture => &KindInfo {
+                name: "Predict posture",
+                glyph: "🎞",
+                category: Category::Measure,
+                blurb: "One scan moved as a posture template's cohort moved (lying to seated, \
+                        say): its bones walked out from a root along the cohort's joints, the \
+                        organs offset as theirs were, the rest blended into an invertible path. \
+                        The report has the tables of a posture model and, given the same \
+                        patient scanned in that posture, how close the prediction comes; the \
+                        predicted image and structures optionally as DICOM.",
+                ends_a_branch: false,
+                writes: true,
+            },
+            Kind::PostureSample => &KindInfo {
+                name: "Posture sample",
+                glyph: "🎞",
+                category: Category::Measure,
+                blurb: "A pair's posture model kept for a posture template: each bone's motion, \
+                        the joints where bones touch, each organ's offset from where the bones \
+                        carry it, written as sample.json under a label. On a batch of pairs \
+                        (DICOM folders), one sample per case; posture_cli --make-template or \
+                        the MCP's build_posture_template gather them into a template.",
+                ends_a_branch: false,
+                writes: true,
+            },
             Kind::Drr => &KindInfo {
                 name: "DRR",
                 glyph: "☢",
@@ -746,6 +775,40 @@ impl Kind {
                         "a third state: the path becomes a chain",
                     )
                     .optional(),
+                ];
+                P
+            }
+            Kind::PredictPosture => {
+                const P: &[PortSpec] = &[
+                    PortSpec::one(
+                        "Scan",
+                        &[T::Image],
+                        "the scan to move: an image series with its bones contoured under the \
+                         cohort's names",
+                    ),
+                    PortSpec::one(
+                        "Truth",
+                        &[T::Image],
+                        "the same patient scanned in the predicted posture: the prediction is \
+                         checked against it",
+                    )
+                    .optional(),
+                ];
+                P
+            }
+            Kind::PostureSample => {
+                const P: &[PortSpec] = &[
+                    PortSpec::one(
+                        "Start",
+                        &[T::Image],
+                        "the first posture (the template's from): an image series and its \
+                         bones",
+                    ),
+                    PortSpec::one(
+                        "Next",
+                        &[T::Image],
+                        "the second posture (the template's to), of the same patient",
+                    ),
                 ];
                 P
             }
@@ -1026,6 +1089,22 @@ impl Kind {
                 )];
                 P
             }
+            Kind::PredictPosture => {
+                const P: &[OutSpec] = &[out(
+                    "Report",
+                    T::Report,
+                    "the predicted model's tables and, with a truth, the check",
+                )];
+                P
+            }
+            Kind::PostureSample => {
+                const P: &[OutSpec] = &[out(
+                    "Report",
+                    T::Report,
+                    "what the sample holds and where it was written",
+                )];
+                P
+            }
             Kind::ArchiveImport => &[],
             Kind::SelectImage => {
                 const P: &[OutSpec] = &[out("Image", T::Image, "the image series found")];
@@ -1162,6 +1241,8 @@ impl Kind {
             Kind::SynthesizeCt => Op::SynthesizeCt(Default::default()),
             Kind::EvaluateSct => Op::EvaluateSct(Default::default()),
             Kind::Posture => Op::Posture(Default::default()),
+            Kind::PredictPosture => Op::PredictPosture(Default::default()),
+            Kind::PostureSample => Op::PostureSample(Default::default()),
             Kind::SelectImage => Op::SelectImage(Default::default()),
             Kind::SelectGroup => Op::SelectGroup(Default::default()),
             Kind::SelectStructures => Op::SelectStructures(Default::default()),
@@ -1213,6 +1294,8 @@ pub enum Op {
     SynthesizeCt(SynthesizeCt),
     EvaluateSct(EvaluateSct),
     Posture(Posture),
+    PredictPosture(PredictPosture),
+    PostureSample(PostureSample),
     SelectImage(SelectImage),
     SelectGroup(SelectGroup),
     SelectStructures(SelectStructures),
@@ -1250,6 +1333,8 @@ impl Op {
             Op::SynthesizeCt(_) => Kind::SynthesizeCt,
             Op::EvaluateSct(_) => Kind::EvaluateSct,
             Op::Posture(_) => Kind::Posture,
+            Op::PredictPosture(_) => Kind::PredictPosture,
+            Op::PostureSample(_) => Kind::PostureSample,
             Op::SelectImage(_) => Kind::SelectImage,
             Op::SelectGroup(_) => Kind::SelectGroup,
             Op::SelectStructures(_) => Kind::SelectStructures,
@@ -1282,27 +1367,41 @@ impl Op {
     pub fn summary(&self) -> Vec<String> {
         let quoted = |s: &str| format!("'{}'", s.trim());
         match self {
-            Op::Posture(p) => vec![
-                format!(
-                    "{}, anchor {}",
-                    Mode::from_key(&p.mode).map_or("?", |m| m.label()),
-                    if p.anchor.trim().is_empty() {
-                        "the image"
-                    } else {
-                        p.anchor.trim()
-                    }
-                ),
-                if p.bodies.trim().is_empty() {
-                    "rigid: the bones".to_string()
+            Op::Posture(p) => p.summary(),
+            Op::PredictPosture(p) => vec![
+                if p.template.trim().is_empty() {
+                    "no template yet".to_string()
                 } else {
-                    format!("rigid: {}", p.bodies.trim())
+                    format!("template {}", quoted(&p.template))
                 },
                 format!(
-                    "lattice {:.0} mm{}",
-                    p.lattice_mm,
-                    if p.residual { ", residual" } else { "" }
+                    "{}{}",
+                    if p.organs {
+                        "bones and organs"
+                    } else {
+                        "bones only"
+                    },
+                    if p.whole_scan { ", whole scan" } else { "" }
                 ),
+                if p.folder.trim().is_empty() {
+                    "tables only".to_string()
+                } else {
+                    "and the predicted image".to_string()
+                },
             ],
+            Op::PostureSample(p) => {
+                let mut v = p.model.summary();
+                v.truncate(2);
+                v.push(format!(
+                    "label {}",
+                    if p.label.trim().is_empty() {
+                        "{input}".to_string()
+                    } else {
+                        quoted(&p.label)
+                    }
+                ));
+                v
+            }
             Op::LoadFolder(p) => {
                 let path = p.path.trim().replace('\\', "/");
                 let tail: Vec<&str> = path.rsplit('/').filter(|s| !s.is_empty()).take(2).collect();
@@ -1682,9 +1781,16 @@ impl Op {
     pub fn param_problems(&self) -> Vec<String> {
         let mut v = Vec::new();
         match self {
-            Op::Posture(p) => {
-                if Mode::from_key(&p.mode).is_none() {
-                    v.push("the mode is diffeomorphic or linear".into());
+            Op::Posture(p) => p.problems(&mut v),
+            Op::PostureSample(p) => {
+                p.model.problems(&mut v);
+                if p.folder.trim().is_empty() {
+                    v.push("no folder is given".into());
+                }
+            }
+            Op::PredictPosture(p) => {
+                if p.template.trim().is_empty() {
+                    v.push("no template is given".into());
                 }
                 if !(2.0..=30.0).contains(&p.lattice_mm) {
                     v.push("the lattice is 2 to 30 mm".into());
@@ -3043,7 +3149,10 @@ impl Default for SynthesizeCt {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Posture {
-    /// A structure on every state, `image` or `scanner`.
+    /// `auto` (or empty: the sacrum when every scan sees all of it, else
+    /// the middle vertebra every scan sees whole, else the largest such
+    /// bone, else the image), a structure on every state, `image` or
+    /// `scanner`.
     pub anchor: String,
     /// `diffeomorphic` or `linear`.
     pub mode: String,
@@ -3051,8 +3160,18 @@ pub struct Posture {
     pub bodies: String,
     /// A B-spline residual on top of the bodies.
     pub residual: bool,
+    /// The residual's control lattice, mm.
+    pub residual_grid_mm: f64,
+    /// The residual's bending penalty.
+    pub residual_reg: f64,
+    /// The residual's measure: `mi` (mutual information) or `msd` (mean
+    /// squares).
+    pub residual_metric: String,
     pub lattice_mm: f64,
     pub reach_mm: f64,
+    /// Fit and draw the scans as they are, couch and chair included; by
+    /// default each state is its patient only (outside its EXTERNAL to air).
+    pub whole_scan: bool,
     /// The WEPL to each structure along a beam at these IEC angles.
     pub wepl: bool,
     pub gantry_deg: f64,
@@ -3063,17 +3182,155 @@ pub struct Posture {
 
 impl Default for Posture {
     fn default() -> Self {
+        let r = crate::workflow::posture::default_residual();
         Posture {
-            anchor: "image".into(),
+            anchor: "auto".into(),
             mode: "diffeomorphic".into(),
             bodies: String::new(),
             residual: false,
+            residual_grid_mm: r.grid_spacing_mm,
+            residual_reg: r.regularization,
+            residual_metric: residual_metric_key(r.metric).into(),
             lattice_mm: 6.0,
             reach_mm: 40.0,
+            whole_scan: false,
             wepl: false,
             gantry_deg: 90.0,
             couch_deg: 0.0,
             smooth_chain: true,
+        }
+    }
+}
+
+/// A residual measure by the name the step's file keeps.
+pub fn residual_metric_key(m: crate::registration::Metric) -> &'static str {
+    match m {
+        crate::registration::Metric::MutualInformation => "mi",
+        _ => "msd",
+    }
+}
+
+/// The residual measure a step's file names: `mi` or `msd`.
+pub fn residual_metric(key: &str) -> Option<crate::registration::Metric> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "mi" | "mutual information" => Some(crate::registration::Metric::MutualInformation),
+        "msd" | "mean squares" => Some(crate::registration::Metric::MeanSquares),
+        _ => None,
+    }
+}
+
+impl Posture {
+    /// The canvas lines: mode and anchor (an empty one is *auto*), the
+    /// bodies, the lattice and the residual.
+    pub fn summary(&self) -> Vec<String> {
+        vec![
+            format!(
+                "{}, anchor {}",
+                Mode::from_key(&self.mode).map_or("?", |m| m.label()),
+                if self.anchor.trim().is_empty() {
+                    "auto"
+                } else {
+                    self.anchor.trim()
+                }
+            ),
+            if self.bodies.trim().is_empty() {
+                "rigid: the bones".to_string()
+            } else {
+                format!("rigid: {}", self.bodies.trim())
+            },
+            format!(
+                "lattice {:.0} mm{}{}",
+                self.lattice_mm,
+                if self.residual {
+                    format!(
+                        ", residual {:.0} mm {}",
+                        self.residual_grid_mm,
+                        self.residual_metric.trim()
+                    )
+                } else {
+                    String::new()
+                },
+                if self.whole_scan { ", whole scan" } else { "" }
+            ),
+        ]
+    }
+
+    /// What is wrong with the parameters.
+    fn problems(&self, v: &mut Vec<String>) {
+        if Mode::from_key(&self.mode).is_none() {
+            v.push("the mode is diffeomorphic or linear".into());
+        }
+        if !(2.0..=30.0).contains(&self.lattice_mm) {
+            v.push("the lattice is 2 to 30 mm".into());
+        }
+        if self.residual {
+            if residual_metric(&self.residual_metric).is_none() {
+                v.push("the residual's measure is mi or msd".into());
+            }
+            if !(5.0..=200.0).contains(&self.residual_grid_mm) {
+                v.push("the residual's lattice is 5 to 200 mm".into());
+            }
+            if self.residual_reg.is_nan() || self.residual_reg < 0.0 {
+                v.push("the residual's bending penalty is zero or more".into());
+            }
+        }
+    }
+}
+
+/// One scan moved as a posture template's cohort moved
+/// ([`crate::workflow::posture::predict`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PredictPosture {
+    /// A template by name (the station's posture templates, as the posture
+    /// window lists them) or a `.rdsposture-template` file.
+    pub template: String,
+    /// Move the organs the template has offsets for (else the bones alone).
+    pub organs: bool,
+    /// Move and draw the scan as it is, couch included; by default the
+    /// patient only.
+    pub whole_scan: bool,
+    pub lattice_mm: f64,
+    pub reach_mm: f64,
+    /// Where the predicted image and structures are written as DICOM
+    /// (inside the run folder unless absolute); empty: nothing is written.
+    pub folder: String,
+}
+
+impl Default for PredictPosture {
+    fn default() -> Self {
+        PredictPosture {
+            template: String::new(),
+            organs: true,
+            whole_scan: false,
+            lattice_mm: 6.0,
+            reach_mm: 40.0,
+            folder: String::new(),
+        }
+    }
+}
+
+/// A pair's posture model kept as a sample for a posture template
+/// ([`crate::posture::template`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PostureSample {
+    /// How the pair's model is built, as the *Posture model* step builds it.
+    #[serde(flatten)]
+    pub model: Posture,
+    /// The sample's label in the template (a pseudonymised code; never read
+    /// from the files); empty: the case's title (`{input}`).
+    pub label: String,
+    /// Where `sample.json` goes, inside the run folder unless absolute.
+    pub folder: String,
+}
+
+impl Default for PostureSample {
+    fn default() -> Self {
+        PostureSample {
+            model: Posture::default(),
+            label: String::new(),
+            folder: "posture-samples/{input}".into(),
         }
     }
 }

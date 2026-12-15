@@ -162,15 +162,37 @@ fn c_public(s: &str) -> Public {
     super::phi::Redactor::new().text(s)
 }
 
-/// The first 200 characters of a result, for the log.
+/// The first 200 characters of a result, for the log (a picture left out).
 fn summary_of(v: &Value) -> String {
-    let s = v.to_string();
+    let s = match v.get(super::IMAGE_KEY) {
+        Some(_) => {
+            let mut v = v.clone();
+            if let Some(m) = v.as_object_mut() {
+                m.remove(super::IMAGE_KEY);
+            }
+            v.to_string()
+        }
+        None => v.to_string(),
+    };
     s.chars().take(200).collect()
 }
 
+/// A tool's answer as the protocol carries it: the JSON as structured
+/// content and as text, and a picture (`render_view`) as an image block
+/// first, so a client shows it rather than reading base64.
 fn tool_result(outcome: Outcome) -> CallToolResult {
     match outcome {
-        Ok(v) => CallToolResult::structured(v),
+        Ok(mut v) => {
+            let image = v
+                .as_object_mut()
+                .and_then(|m| m.remove(super::IMAGE_KEY))
+                .and_then(|i| i.as_str().map(str::to_string));
+            let mut r = CallToolResult::structured(v);
+            if let Some(png) = image {
+                r.content.insert(0, ContentBlock::image(png, "image/png"));
+            }
+            r
+        }
         Err(e) => CallToolResult::error(vec![ContentBlock::text(e.into_string())]),
     }
 }

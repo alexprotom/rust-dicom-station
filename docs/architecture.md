@@ -843,6 +843,9 @@ src/
                       their contact centres, every pair directly) and organ
                       offsets, one scan's bones walked out from a root,
                       leave one out, the .rdsposture-template file
+    names.rs          one key per structure across nomenclatures (vertebral
+                      levels, TG-263 of the models' classes): a scan's
+                      names read as a template's
   dvh.rs            dose-volume histograms: sampling, curves, metrics,
                     protocol constraints, CSV                                    Dose
   derived.rs        the recipe a derived structure carries: the expression,
@@ -871,6 +874,11 @@ src/
                     write_derived_image_series) read back for merging; eval.rs
                     the comparison with a CT (MAE / ME / RMSE per HU class,
                     PSNR, SSIM, WET through an HU-to-RSP table, organ Dice)     Sim
+  rsp.rs            relative stopping power from either kind of CT: an RSP
+                    image's values as they are, an HU image's through the
+                    table; one CT's RSP minus another's as a volume (stored
+                    to 0.001); an image's values inside a mask, through its
+                    Rescale                                                     Sim
 
   workflow/         the pipelines without a window around them, shared by the
                     viewer's module sections and the MCP server                  4D
@@ -896,6 +904,9 @@ src/
                       (build); a saved model's tables (reopen); the image at a
                       time and the path as DICOM (export_frame,
                       export_registration)
+    posture_mr.rs     an MR (any scan named its own way) predicted from a
+                      template; a carried image's soft tissue laid onto
+                      the state's contours by structures after the bones
     graph/            user workflows: the steps above (and the engines, loading,
                       export) as nodes of a graph the user draws and saves
                       (docs/workflows.md)
@@ -1438,7 +1449,13 @@ which every program that runs models calls once with the loaded settings.
   (`min_width`), the presets (`SeriesInfo::window_kind`: `CT RSP` never
   shares a window or the HU presets with `CT`), the tools that window
   `data` (`window_raw_of`), the writer of derived series (the map and the
-  source's Rescale Type). A volume resampled from one carries its map.
+  source's Rescale Type), the values inside a structure in *Structure
+  details* (`rsp::values_in`, headed with the unit: a proton CT's mean RSP
+  per structure). A volume resampled from one carries its map. RSP from
+  either kind of CT is `rsp.rs`: an RSP image's values as they are, an HU
+  image's through the `sct::eval::Hlut` table, and `rsp::difference` (a
+  proton CT minus an x-ray CT's RSP, on the first's grid, stored to 0.001
+  and written as a derived series that reads back in RSP).
 * Display: sagittal / coronal view rows run superior → inferior
   (`y = (nz−1) − k`); every producer of view-space pixels honours the same
   flip (asserted by tests).

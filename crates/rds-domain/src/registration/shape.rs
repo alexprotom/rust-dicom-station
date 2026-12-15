@@ -30,6 +30,19 @@
 //! outvote a small one; the per-structure weight is then what the user
 //! says it should be.
 //!
+//! **Cut faces.** A structure cut by a scan ends where the scan ends, and
+//! once an image is resampled into another frame (the posture model's
+//! anchor frame) that end is no longer the lattice's border. Given where
+//! each scan has data ([`ShapeRequest::fixed_cover`], `moving_cover`), a
+//! face whose outside neighbour the scan does not cover is no surface
+//! either; and in each iteration of the rigid stage a point laid where the
+//! other scan has no data - a part of the bone the other field of view
+//! does not show, whose distance there would be the extrapolated value of
+//! the cut - is left out of that iteration's sum (the set is fixed for the
+//! iteration, so the damped steps compare one cost). The before / after
+//! distances and the Dice skip such points and voxels too, so a bone half
+//! seen by one scan is judged on the half both see.
+//!
 //! **The rigid stage** is classical distance-transform (chamfer) matching,
 //! made symmetric:
 //!
@@ -184,6 +197,14 @@ pub struct ShapeRequest {
     pub margin_mm: f64,
     /// Surface points kept per structure and side.
     pub points_per_structure: usize,
+    /// Where the fixed image's scan has data, on the fixed volume's lattice
+    /// (one byte per voxel, 1 covered); `None`: the whole lattice. With a
+    /// cover a face whose outside neighbour the scan does not cover is no
+    /// surface, and a moving surface point laid outside it is left out of
+    /// that iteration (see the module doc, *Cut faces*).
+    pub fixed_cover: Option<Arc<Vec<u8>>>,
+    /// The same for the moving image, on the moving volume's lattice.
+    pub moving_cover: Option<Arc<Vec<u8>>>,
 }
 
 impl Default for ShapeRequest {
@@ -199,6 +220,8 @@ impl Default for ShapeRequest {
             refine: None,
             margin_mm: 10.0,
             points_per_structure: POINTS_PER_STRUCTURE,
+            fixed_cover: None,
+            moving_cover: None,
         }
     }
 }
@@ -396,7 +419,7 @@ impl Crop {
 
 /// A signed distance map, in `f32` millimetres, on a box around one
 /// structure, sampled trilinearly with its derivative.
-struct DistMap {
+pub(crate) struct DistMap {
     d: Vec<f32>,
     dims: [usize; 3],
     origin: Vec3,
@@ -407,7 +430,7 @@ struct DistMap {
 impl DistMap {
     /// The map of `mask` (on `grid`), in its bounding box grown by the
     /// reach and two voxels: everything beyond is at the clamp anyway.
-    fn of(mask: &[u8], grid: &Grid, reach_mm: f64) -> Option<DistMap> {
+    pub(crate) fn of(mask: &[u8], grid: &Grid, reach_mm: f64) -> Option<DistMap> {
         let pad = reach_mm + 2.0 * grid.spacing.iter().cloned().fold(0.0, f64::max);
         let crop = Crop::around(mask, grid, pad)?;
         let g = crop.grid(grid);
@@ -429,7 +452,7 @@ impl DistMap {
     /// image itself ends: a structure cut by the field of view keeps the
     /// distances its last slice has.
     #[inline]
-    fn sample(&self, p: Vec3) -> (f64, Vec3) {
+    pub(crate) fn sample(&self, p: Vec3) -> (f64, Vec3) {
         let d = p - self.origin;
         let mut base = [0usize; 3];
         let mut f = [0.0f64; 3];
@@ -506,6 +529,12 @@ const FACES: [[isize; 3]; 6] = [
 /// the border of the lattice is not surface: a structure cut by the field
 /// of view ends there, its anatomy does not.
 pub fn surface_points(mask: &[u8], grid: &Grid) -> Vec<Vec3> {
+    surface_points_within(mask, grid, None)
+}
+
+/// [`surface_points`] where the scan covers only `cover` (on the same
+/// lattice): a face whose outside neighbour is not covered is a cut too.
+pub fn surface_points_within(mask: &[u8], grid: &Grid, cover: Option<&[u8]>) -> Vec<Vec3> {
     let [nx, ny, nz] = grid.dims;
     let Some((lo, hi)) = morphology::mask_bbox(mask, grid.dims) else {
         return Vec::new();
@@ -531,7 +560,11 @@ pub fn surface_points(mask: &[u8], grid: &Grid) -> Vec<Vec3> {
                         {
                             continue;
                         }
-                        if mask[kk as usize * nx * ny + jj as usize * nx + ii as usize] == 0 {
+                        let at = kk as usize * nx * ny + jj as usize * nx + ii as usize;
+                        if cover.is_some_and(|c| c.get(at).is_none_or(|&v| v == 0)) {
+                            continue;
+                        }
+                        if mask[at] == 0 {
                             out.push(grid.voxel_to_patient(
                                 i as f64 + 0.5 * f[0] as f64,
                                 j as f64 + 0.5 * f[1] as f64,
@@ -617,10 +650,71 @@ fn huber(r: f64, delta: Option<f64>) -> (f64, f64) {
     }
 }
 
-/// The two lattices' maps, one per pair and side.
+/// The two lattices' maps, one per pair and side, and where each scan has
+/// data when that is known.
 struct Maps {
     fixed: Vec<DistMap>,
     moving: Vec<DistMap>,
+    fixed_cover: Option<Cover>,
+    moving_cover: Option<Cover>,
+}
+
+/// Where a scan has data: a mask on its lattice, read at the nearest voxel.
+struct Cover {
+    mask: Arc<Vec<u8>>,
+    grid: Grid,
+}
+
+impl Cover {
+    /// Is the patient point `p` inside the scan?
+    #[inline]
+    fn holds(&self, p: Vec3) -> bool {
+        let v = self.grid.patient_to_voxel(p);
+        let [nx, ny, nz] = self.grid.dims;
+        let (i, j, k) = (v[0].round(), v[1].round(), v[2].round());
+        if i < 0.0 || j < 0.0 || k < 0.0 {
+            return false;
+        }
+        let (i, j, k) = (i as usize, j as usize, k as usize);
+        i < nx
+            && j < ny
+            && k < nz
+            && self
+                .mask
+                .get((k * ny + j) * nx + i)
+                .is_some_and(|&c| c != 0)
+    }
+}
+
+impl Maps {
+    fn has_cover(&self) -> bool {
+        self.fixed_cover.is_some() || self.moving_cover.is_some()
+    }
+
+    /// Does the point land where the other scan has data under `t`?
+    #[inline]
+    fn covered(&self, t: &Transform3, s: &Sample) -> bool {
+        if s.back {
+            self.fixed_cover
+                .as_ref()
+                .is_none_or(|c| c.holds(t.unmap(s.p)))
+        } else {
+            self.moving_cover
+                .as_ref()
+                .is_none_or(|c| c.holds(t.map(s.p)))
+        }
+    }
+
+    /// The samples that take part at `t`: all of them without a cover.
+    fn active(&self, t: &Transform3, samples: &[Sample]) -> Option<Vec<Sample>> {
+        self.has_cover().then(|| {
+            samples
+                .par_iter()
+                .filter(|s| self.covered(t, s))
+                .copied()
+                .collect()
+        })
+    }
 }
 
 /// What a rigid transform needs per point, computed once per evaluation.
@@ -768,11 +862,35 @@ fn fit_rigid(
     let n = active.len();
     let mut lambda = 1e-3;
     let mut iters = 0;
-    let mut cur = evaluate(&RigidTransform::new(theta, center), samples, maps, robust);
-    for _ in 0..MAX_ITERATIONS {
+    // With covers, the points that take part are chosen afresh at the start
+    // of every iteration and kept through its damped steps.
+    let pick = |theta: [f64; 6]| {
+        maps.active(
+            &Transform3::rigid_only(RigidTransform::new(theta, center)),
+            samples,
+        )
+    };
+    let mut taking = pick(theta);
+    let mut cur = evaluate(
+        &RigidTransform::new(theta, center),
+        taking.as_deref().unwrap_or(samples),
+        maps,
+        robust,
+    );
+    for round in 0..MAX_ITERATIONS {
         if p.cancelled() {
             bail!("registration {}", progress::CANCELLED);
         }
+        if round > 0 && maps.has_cover() {
+            taking = pick(theta);
+            cur = evaluate(
+                &RigidTransform::new(theta, center),
+                taking.as_deref().unwrap_or(samples),
+                maps,
+                robust,
+            );
+        }
+        let samples = taking.as_deref().unwrap_or(samples);
         // The matrix is accumulated as its upper triangle.
         let h = |i: usize, j: usize| {
             if i <= j {
@@ -833,12 +951,15 @@ fn fit_rigid(
 }
 
 /// The residual of every point under any transform (a warp included):
-/// what the before / after numbers are made of.
+/// what the before / after numbers are made of. NaN for a point laid where
+/// the other scan has no data.
 fn residuals(t: &Transform3, samples: &[Sample], maps: &Maps) -> Vec<f64> {
     samples
         .par_iter()
         .map(|s| {
-            if s.back {
+            if !maps.covered(t, s) {
+                f64::NAN
+            } else if s.back {
                 maps.fixed[s.pair].sample(t.unmap(s.p)).0
             } else {
                 maps.moving[s.pair].sample(t.map(s.p)).0
@@ -853,6 +974,9 @@ fn surface_stats(r: &[f64], samples: &[Sample], pairs: usize) -> (Vec<(f64, f64)
     let mut per = vec![(0.0f64, 0.0f64, 0usize); pairs];
     let (mut wsum, mut wsq) = (0.0, 0.0);
     for (s, &d) in samples.iter().zip(r) {
+        if d.is_nan() {
+            continue;
+        }
         let e = &mut per[s.pair];
         e.0 += d.abs();
         e.1 += d * d;
@@ -863,7 +987,12 @@ fn surface_stats(r: &[f64], samples: &[Sample], pairs: usize) -> (Vec<(f64, f64)
     let per = per
         .into_iter()
         .map(|(a, q, n)| {
-            let n = n.max(1) as f64;
+            // Every point of a pair laid outside the other scan: nothing
+            // to say about it.
+            if n == 0 {
+                return (f64::NAN, f64::NAN);
+            }
+            let n = n as f64;
             (a / n, (q / n).sqrt())
         })
         .collect();
@@ -874,7 +1003,13 @@ fn surface_stats(r: &[f64], samples: &[Sample], pairs: usize) -> (Vec<(f64, f64)
 /// against the fixed one: carried by the propagation itself (its mapping
 /// lattice keeps a deformable transform affordable on a whole organ), the
 /// way the registration module scores structures, so the two agree.
-fn dice_through(t: &Transform3, pair: &ShapePair, fixed: &Volume, moving: &Volume) -> Option<f64> {
+fn dice_through(
+    t: &Transform3,
+    pair: &ShapePair,
+    fixed: &Volume,
+    moving: &Volume,
+    maps: &Maps,
+) -> Option<f64> {
     let subject = crate::propagate::Subject {
         name: pair.name.clone(),
         color: pair.color,
@@ -895,7 +1030,48 @@ fn dice_through(t: &Transform3, pair: &ShapePair, fixed: &Volume, moving: &Volum
     .ok()?
     .pop()?
     .mask;
-    crate::motion::dice(&pair.fixed, &carried)
+    if !maps.has_cover() {
+        return crate::motion::dice(&pair.fixed, &carried);
+    }
+    // Only the voxels both scans see: covered by the fixed scan, and laid
+    // by the transform where the moving scan has data.
+    let grid = fixed.grid();
+    let [nx, ny, _] = grid.dims;
+    let (inter, total) = crate::par::ordered_fold(
+        &pair.fixed,
+        |part, start| {
+            let (mut inter, mut total) = (0usize, 0usize);
+            for (o, &f) in part.iter().enumerate() {
+                let n = start + o;
+                let c = carried[n];
+                if f == 0 && c == 0 {
+                    continue;
+                }
+                let x = grid.voxel_to_patient(
+                    (n % nx) as f64,
+                    ((n / nx) % ny) as f64,
+                    (n / (nx * ny)) as f64,
+                );
+                let seen = maps
+                    .fixed_cover
+                    .as_ref()
+                    .is_none_or(|cv| cv.mask.get(n).is_some_and(|&v| v != 0))
+                    && maps
+                        .moving_cover
+                        .as_ref()
+                        .is_none_or(|cv| cv.holds(t.map(x)));
+                if !seen {
+                    continue;
+                }
+                total += usize::from(f != 0) + usize::from(c != 0);
+                inter += usize::from(f != 0 && c != 0);
+            }
+            (inter, total)
+        },
+        |a, b| (a.0 + b.0, a.1 + b.1),
+        (0, 0),
+    );
+    (total > 0).then(|| 2.0 * inter as f64 / total as f64)
 }
 
 // ---------------------------------------------------------------------------
@@ -942,12 +1118,25 @@ pub fn register(
         }
     }
     let n_pairs = req.pairs.len();
+    if req.fixed_cover.as_ref().is_some_and(|c| c.len() != nf)
+        || req.moving_cover.as_ref().is_some_and(|c| c.len() != nm)
+    {
+        bail!("a scan's cover is not on its image's lattice");
+    }
 
     // ---- maps and points ----
     p.set_phase(0.0, 0.15);
     let mut maps = Maps {
         fixed: Vec::with_capacity(n_pairs),
         moving: Vec::with_capacity(n_pairs),
+        fixed_cover: req.fixed_cover.clone().map(|mask| Cover {
+            mask,
+            grid: fgrid.clone(),
+        }),
+        moving_cover: req.moving_cover.clone().map(|mask| Cover {
+            mask,
+            grid: mgrid.clone(),
+        }),
     };
     let mut samples: Vec<Sample> = Vec::new();
     let mut fixed_points: Vec<Vec3> = Vec::new();
@@ -969,12 +1158,20 @@ pub fn register(
         maps.fixed.push(fmap);
         maps.moving.push(mmap);
         let fpts = thin(
-            surface_points(&pair.fixed, &fgrid),
+            surface_points_within(
+                &pair.fixed,
+                &fgrid,
+                req.fixed_cover.as_deref().map(|c| &c[..]),
+            ),
             keep,
             0x5EED + 2 * k as u64,
         );
         let mpts = thin(
-            surface_points(&pair.moving, &mgrid),
+            surface_points_within(
+                &pair.moving,
+                &mgrid,
+                req.moving_cover.as_deref().map(|c| &c[..]),
+            ),
             keep,
             0x5EED + 2 * k as u64 + 1,
         );
@@ -1173,8 +1370,8 @@ pub fn register(
     for (k, line) in lines.iter_mut().enumerate() {
         line.mean_after_mm = per_after[k].0;
         line.rms_after_mm = per_after[k].1;
-        line.dice_before = dice_through(&initial, &req.pairs[k], fixed, moving);
-        line.dice_after = dice_through(&transform, &req.pairs[k], fixed, moving);
+        line.dice_before = dice_through(&initial, &req.pairs[k], fixed, moving, &maps);
+        line.dice_after = dice_through(&transform, &req.pairs[k], fixed, moving, &maps);
     }
     report.lines = lines;
 
@@ -1356,6 +1553,8 @@ mod tests {
         let maps = Maps {
             fixed: vec![DistMap::of(&fm, &gf, 20.0).unwrap()],
             moving: vec![DistMap::of(&mm, &gm, 20.0).unwrap()],
+            fixed_cover: None,
+            moving_cover: None,
         };
         let mut samples: Vec<Sample> = thin(surface_points(&fm, &gf), 300, 1)
             .into_iter()

@@ -39,7 +39,9 @@
 //!    exactly its screw and the space between them smoothly and invertibly.
 //! 3. *Residual*: what is left after the bodies (organ filling, gravity on
 //!    the abdomen) by the existing B-spline engines, faded to nothing inside
-//!    the bodies, as a second velocity field `u`.
+//!    the bodies, as a second velocity field `u` - or fitted as that
+//!    velocity directly, by the image and the organs contoured on both
+//!    states, and held back only where it would fold ([`residual`]).
 //!
 //! **The path.** For a stationary velocity field the deformation at time
 //! `t` is its flow for time `t`, so the whole path is
@@ -75,11 +77,14 @@
 //! through the states of a chain; [`apply`] the path applied to
 //! points, meshes, structure sets, volumes and doses, the key frames and
 //! the three slices on screen ([`gpu`] the same slices on the GPU);
-//! [`measure`] the four tables, the checks and the CSV; [`file`] the model
+//! [`measure`] the four tables, the checks and the CSV; [`anatomy`] the
+//! bones' anatomical frames and the posture parameters (pelvic tilt,
+//! lordosis, the hips) read in them; [`file`] the model
 //! as a file; [`film`] the path as an animated GIF, rendered frame by
 //! frame; [`crate::workflow::posture`] the one entry the viewer, the CLI
 //! (`examples/posture_cli.rs`), the MCP server and the workflow step call.
 
+pub mod anatomy;
 pub mod apply;
 pub mod chain;
 pub mod file;
@@ -87,7 +92,9 @@ pub mod film;
 pub mod fit;
 pub mod gpu;
 pub mod measure;
+pub mod names;
 pub mod polyrigid;
+pub mod residual;
 pub mod se3;
 pub mod svf;
 pub mod template;

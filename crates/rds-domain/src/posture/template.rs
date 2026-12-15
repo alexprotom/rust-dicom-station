@@ -31,12 +31,37 @@
 //! as a **direct** relation about the middle of their two centroids: a rib
 //! barely moves relative to the vertebrae near it, while the chain of
 //! joints from the root out to it adds every joint's spread on the way.
-//! Rotation vectors are read in the first state's patient
-//! axes: every state of a cohort lying the same way (HFS) has them along
-//! the same anatomical directions to within the patients' own supine
-//! posture, which is a second-order error for turns of ten or twenty
-//! degrees. Anatomical bone frames (endplate normals, the anterior pelvic
-//! plane) would remove it, and are the next step.
+//! **In the bones' own frames.** A sample made since anatomical frames were
+//! added keeps each bone's frame at the first state ([`SampleBody::frame`],
+//! [`super::anatomy`]: the anterior pelvic plane, a vertebra's endplates,
+//! a femur's shaft, else the principal axes), and a relation every sample
+//! of which has the frame of its first bone (by name) is read in that
+//! frame: `F_a^T w` and `F_a^T tau` ([`EdgeStats::in_frame`]), turned back
+//! into the predicted patient's axes by that patient's own `F_a`. A sacrum
+//! tilted ten degrees more than the cohort's then turns about its own
+//! axes, not the supine patient's. Only the frames found from anatomy
+//! are kept (the pelvic plane, the endplates, the S1 plate, the femoral
+//! shaft), not a bone's principal axes, which for a shoulder blade or a
+//! round bone turn from patient to patient with the shape. This is asked
+//! for ([`StatsOptions::frames`]); by default, and always for a template of
+//! older samples (no frames), every relation is read in the first state's
+//! patient axes: every state of a cohort lying the same way (HFS) has them
+//! along the same anatomical directions to within the patients' own supine
+//! posture, and on the supine and upright cohort (15 pairs, all HFS)
+//! the leave-one-out was no better in the frames (thoracic 3.0 / 1.5 / 7.4
+//! mm against 3.0 / 1.3 / 7.4, ribs 6.4 / 4.8 / 12.6 against 6.4 / 4.8 /
+//! 12.9; mean / median / p90). Where the first postures differ (lying and
+//! prone, flat and on a wedge) is where they should matter.
+//!
+//! **Scaled by a posture parameter.** A sample also keeps the pair's
+//! posture parameters' changes ([`Sample::params`]: the anatomical ones of
+//! [`super::anatomy::Param`] by key, and `posture` for the parameter typed
+//! for the two states, a chair's angle say). With
+//! [`StatsOptions::scale`] = (key, target), each sample's relation is
+//! scaled by `target / its own change` before the median - the motion
+//! taken as proportional to the parameter - so a template of patients
+//! seated at 70 to 90 degrees predicts one at 60; samples without the
+//! parameter, or with a change under [`MIN_SCALE_PARAM`], are left out.
 //!
 //! **Predicting a patient.** On a new scan with its bones contoured, the
 //! joints are found the same way, and the bones' motions are walked out
@@ -64,10 +89,20 @@
 //! gas, lungs with breathing) are not deformations of the same material,
 //! and are left out of the offsets.
 //!
+//! **The second scanner.** A prediction is made in the first scan's frame;
+//! a scan in the second posture stands in its own scanner, the pelvis of a
+//! seated patient tilted back against the lying one's. [`Template::scanner_rotation`]
+//! is the median, over the samples that have the prediction's root, of the
+//! root's orientation in the second scanner (`scanner o T_root`; read as
+//! the root's anatomical frame there, `R F_root`, when the samples have
+//! it), which [`crate::workflow::posture::predict`] can lay the predicted
+//! state in.
+//!
 //! **Leave one out** ([`leave_one_out`]): each patient predicted from the
 //! others, bones against its own fitted motions (relative to the root, at
 //! the seven points of each bone) and organs against their contoured
-//! centroids, with the error of predicting no motion at all beside each.
+//! centroids, with the error of predicting no motion at all beside each;
+//! and the root's orientation in the second scanner against its own.
 //!
 //! The file (`.rdsposture-template`, JSON) is the samples themselves, so a
 //! template can be extended by one more patient, and every statistic is
@@ -102,6 +137,11 @@ pub const MIN_EDGE_SAMPLES: usize = 3;
 pub const MIN_ORGAN_SAMPLES: usize = 3;
 /// Organs smaller than this, cm3, on either state are not sampled.
 pub const MIN_ORGAN_CM3: f64 = 5.0;
+
+/// A sample whose own change of the scaling parameter is smaller than
+/// this (degrees, or the parameter's unit) is left out of a scaled
+/// template: its ratio would be noise.
+pub const MIN_SCALE_PARAM: f64 = 2.0;
 
 /// The file a pair's sample is written to beside its model.
 pub const SAMPLE_FILE: &str = "sample.json";
@@ -232,6 +272,11 @@ pub struct SampleBody {
     /// Mean surface distance of its fit, mm (0 for the anchor).
     pub fit_mm: f64,
     pub anchor: bool,
+    /// Its anatomical frame at the first state ([`super::anatomy::frames`]),
+    /// columns x (left), y (posterior), z (superior); `None` in a sample
+    /// made before frames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<M3>,
 }
 
 /// Two bones that touch at the first state.
@@ -279,6 +324,11 @@ pub struct Sample {
     pub bodies: Vec<SampleBody>,
     pub joints: Vec<SampleJoint>,
     pub organs: Vec<SampleOrgan>,
+    /// The pair's posture parameters' changes, first state to second: the
+    /// anatomical ones by [`super::anatomy::Param::key`], and `posture`
+    /// for the one typed for both states. Empty in an older sample.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, f64>,
 }
 
 impl Sample {
@@ -298,6 +348,13 @@ impl Sample {
         self.bodies
             .iter()
             .map(|b| (key(&b.name), b.motion.rigid()))
+            .collect()
+    }
+
+    fn frames(&self) -> BTreeMap<String, M3> {
+        self.bodies
+            .iter()
+            .filter_map(|b| Some((key(&b.name), b.frame?)))
             .collect()
     }
 
@@ -521,16 +578,36 @@ pub struct EdgeStats {
     /// Median distance from the medians: degrees, mm.
     pub w_sd_deg: f64,
     pub tau_sd_mm: f64,
+    /// `w` and `tau` are in `a`'s anatomical frame, not the first state's
+    /// patient axes.
+    pub in_frame: bool,
 }
 
 impl EdgeStats {
-    /// The joint's median motion (`b` relative to `a`) about `centre`.
+    /// The joint's median motion (`b` relative to `a`) about `centre`, its
+    /// numbers in the patient axes (a relation not [`Self::in_frame`]).
     pub fn motion_about(&self, centre: Vec3) -> Rigid {
         let r = rotation(self.w);
         Rigid {
             r,
             t: centre + self.tau - se3::mat_vec(&r, centre),
         }
+    }
+
+    /// The joint's median motion about `centre` for a patient whose `a`
+    /// has the frame `fa`: read back from `a`'s frame when the relation is
+    /// kept in it; without `fa` (this patient's bone is cut by the scan),
+    /// read as if the frame were the patient's axes.
+    pub fn motion_in(&self, centre: Vec3, fa: Option<&M3>) -> Option<Rigid> {
+        let Some(f) = fa.filter(|_| self.in_frame) else {
+            return Some(self.motion_about(centre));
+        };
+        let (w, tau) = (se3::mat_vec(f, self.w), se3::mat_vec(f, self.tau));
+        let r = rotation(w);
+        Some(Rigid {
+            r,
+            t: centre + tau - se3::mat_vec(&r, centre),
+        })
     }
 
     /// The median turn, degrees.
@@ -550,26 +627,76 @@ pub struct OrganStats {
     pub sd_mm: f64,
 }
 
+/// How a template's relations are read (see the module doc).
+#[derive(Clone, Debug, Default)]
+pub struct StatsOptions {
+    /// In each relation's first bone's anatomical frame, where every
+    /// sample has it; false (the default): the first state's patient axes
+    /// (see the module doc for why).
+    pub frames: bool,
+    /// Each sample's relation scaled by `target / its own change` of this
+    /// parameter (its key, the target change).
+    pub scale: Option<(String, f64)>,
+}
+
 /// The relations of `samples`: every joint, and every pair of bones
 /// directly.
 pub fn edge_stats<'a>(
     samples: impl IntoIterator<Item = &'a Sample>,
 ) -> BTreeMap<EdgeKey, EdgeStats> {
-    let mut acc: BTreeMap<EdgeKey, (Vec<Vec3>, Vec<Vec3>)> = BTreeMap::new();
-    let mut push = |a: &str, b: &str, joint: bool, ta: &Rigid, tb: &Rigid, c: Vec3| {
-        let (ka, kb) = (key(a), key(b));
-        let (ka, kb, ta, tb) = if ka <= kb {
-            (ka, kb, ta, tb)
-        } else {
-            (kb, ka, tb, ta)
-        };
-        let rel = relative(ta, tb);
-        let e = acc.entry((ka, kb, joint)).or_default();
-        e.0.push(se3::log_rotation(&rel.r));
-        e.1.push(rel.map(c) - c);
-    };
+    edge_stats_with(samples, &StatsOptions::default())
+}
+
+/// [`edge_stats`] read as `opts` says.
+pub fn edge_stats_with<'a>(
+    samples: impl IntoIterator<Item = &'a Sample>,
+    opts: &StatsOptions,
+) -> BTreeMap<EdgeKey, EdgeStats> {
+    #[derive(Default)]
+    struct Acc {
+        w: Vec<Vec3>,
+        t: Vec<Vec3>,
+        wf: Vec<Vec3>,
+        tf: Vec<Vec3>,
+        framed: bool,
+    }
+    let mut acc: BTreeMap<EdgeKey, Acc> = BTreeMap::new();
     for s in samples {
+        let f = match &opts.scale {
+            None => 1.0,
+            Some((k, target)) => match s.params.get(k) {
+                Some(&p) if p.abs() >= MIN_SCALE_PARAM => target / p,
+                _ => continue,
+            },
+        };
         let m = s.motions();
+        let frames = s.frames();
+        let mut push = |a: &str, b: &str, joint: bool, ta: &Rigid, tb: &Rigid, c: Vec3| {
+            let (ka, kb) = (key(a), key(b));
+            let (ka, kb, ta, tb) = if ka <= kb {
+                (ka, kb, ta, tb)
+            } else {
+                (kb, ka, tb, ta)
+            };
+            let rel = relative(ta, tb);
+            let w = se3::log_rotation(&rel.r) * f;
+            let tau = (rel.map(c) - c) * f;
+            let fa = frames.get(&ka).copied();
+            let e = acc.entry((ka, kb, joint)).or_insert_with(|| Acc {
+                framed: true,
+                ..Acc::default()
+            });
+            e.w.push(w);
+            e.t.push(tau);
+            match fa {
+                Some(fa) => {
+                    let ft = se3::transpose(&fa);
+                    e.wf.push(se3::mat_vec(&ft, w));
+                    e.tf.push(se3::mat_vec(&ft, tau));
+                }
+                None => e.framed = false,
+            }
+        };
         for j in &s.joints {
             if let (Some(ta), Some(tb)) = (m.get(&key(&j.a)), m.get(&key(&j.b))) {
                 push(&j.a, &j.b, true, ta, tb, v3(j.centre));
@@ -590,7 +717,9 @@ pub fn edge_stats<'a>(
         }
     }
     acc.into_iter()
-        .map(|((a, b, joint), (ws, ts))| {
+        .map(|((a, b, joint), e)| {
+            let in_frame = opts.frames && e.framed && !e.wf.is_empty();
+            let (ws, ts) = if in_frame { (e.wf, e.tf) } else { (e.w, e.t) };
             let w = median3(&ws);
             let tau = median3(&ts);
             let st = EdgeStats {
@@ -602,6 +731,7 @@ pub fn edge_stats<'a>(
                 tau,
                 w_sd_deg: spread(&ws, w).to_degrees(),
                 tau_sd_mm: spread(&ts, tau),
+                in_frame,
             };
             ((a, b, joint), st)
         })
@@ -678,11 +808,14 @@ pub struct BodyPrediction {
 }
 
 /// The bones' motions walked out from `root` along the relations the
-/// cohort knows (see the module doc). `joints` are this patient's, by name.
+/// cohort knows (see the module doc). `joints` are this patient's, by name;
+/// `frames` its bones' anatomical frames (by index; where this patient's
+/// bone has none, a relation kept in frames is read in patient axes).
 pub fn predict_bodies(
     edges: &BTreeMap<EdgeKey, EdgeStats>,
     names: &[String],
     centroids: &[Vec3],
+    frames: &[Option<M3>],
     joints: &[SampleJoint],
     root: usize,
 ) -> Vec<BodyPrediction> {
@@ -735,9 +868,12 @@ pub fn predict_bodies(
             let lever = (centroids[v] - c).length();
             let add = (st.w_sd_deg.to_radians() * lever).powi(2) + st.tau_sd_mm.powi(2) + 1.0;
             if cost[u] + add < cost[v] {
-                cost[v] = cost[u] + add;
                 // The stats are `b` relative to `a`: T_b = T_a o M.
-                let m = st.motion_about(c);
+                let ia = if u_is_a { u } else { v };
+                let Some(m) = st.motion_in(c, frames.get(ia).and_then(|f| f.as_ref())) else {
+                    continue;
+                };
+                cost[v] = cost[u] + add;
                 let rel = if u_is_a { m } else { m.inverse() };
                 out[v] = BodyPrediction {
                     motion: Some(rel.then(&tu)),
@@ -844,6 +980,66 @@ impl Template {
 
     pub fn edges(&self, except: Option<usize>) -> BTreeMap<EdgeKey, EdgeStats> {
         edge_stats(self.others(except))
+    }
+
+    /// [`Self::edges`] read as `opts` says ([`StatsOptions`]).
+    pub fn edges_with(
+        &self,
+        except: Option<usize>,
+        opts: &StatsOptions,
+    ) -> BTreeMap<EdgeKey, EdgeStats> {
+        edge_stats_with(self.others(except), opts)
+    }
+
+    /// How many samples carry the posture parameter `key` with a change of
+    /// at least [`MIN_SCALE_PARAM`], and their median change.
+    pub fn param_samples(&self, key: &str) -> (usize, f64) {
+        let v: Vec<f64> = self
+            .samples
+            .iter()
+            .filter_map(|s| s.params.get(key).copied())
+            .filter(|p| p.abs() >= MIN_SCALE_PARAM)
+            .collect();
+        (v.len(), median(v))
+    }
+
+    /// The orientation in the second state's scanner of a prediction whose
+    /// root is `root` (see the module doc): the median over the samples
+    /// (but `except`) that have the bone, of `scanner o T_root` - read in
+    /// the root's anatomical frame and laid back on this patient's
+    /// (`root_frame`) when every one of them has it and `opts.frames` - and
+    /// how many samples gave it. A rotation of the first state's
+    /// coordinates; `None` when no sample has the bone.
+    pub fn scanner_rotation(
+        &self,
+        root: &str,
+        root_frame: Option<&M3>,
+        opts: &StatsOptions,
+        except: Option<usize>,
+    ) -> Option<(M3, usize)> {
+        let k = key(root);
+        let mut plain = Vec::new();
+        let mut framed = Vec::new();
+        for s in self.others(except) {
+            let Some(b) = s.bodies.iter().find(|b| key(&b.name) == k) else {
+                continue;
+            };
+            let r = se3::mat_mul(&s.scanner.r, &b.motion.r);
+            plain.push(se3::log_rotation(&r));
+            if let Some(f) = b.frame {
+                framed.push(se3::log_rotation(&se3::mat_mul(&r, &f)));
+            }
+        }
+        if plain.is_empty() {
+            return None;
+        }
+        match root_frame {
+            Some(f) if opts.frames && framed.len() == plain.len() => {
+                let m = rotation(median3(&framed));
+                Some((se3::mat_mul(&m, &se3::transpose(f)), framed.len()))
+            }
+            _ => Some((rotation(median3(&plain)), plain.len())),
+        }
     }
 
     pub fn organs(&self, except: Option<usize>) -> BTreeMap<String, OrganStats> {
@@ -965,19 +1161,41 @@ pub struct LooPatient {
     pub root: String,
     pub bodies: Vec<LooBody>,
     pub organs: Vec<LooOrgan>,
+    /// The root's orientation in the second scanner as the others predict
+    /// it ([`Template::scanner_rotation`]) against its own, degrees; and
+    /// its own turn there (what leaving the prediction in the first
+    /// scanner's frame misses). `None` when no other sample has the root.
+    pub scanner_deg: Option<f64>,
+    pub scanner_still_deg: Option<f64>,
 }
 
 /// Each patient predicted from the others (see the module doc).
 pub fn leave_one_out(t: &Template) -> Vec<LooPatient> {
+    leave_one_out_with(t, &StatsOptions::default())
+}
+
+/// [`leave_one_out`] with the relations read as `opts` says.
+pub fn leave_one_out_with(t: &Template, opts: &StatsOptions) -> Vec<LooPatient> {
     (0..t.samples.len())
         .filter_map(|i| {
             let s = &t.samples[i];
             let root = s.root()?;
-            let edges = t.edges(Some(i));
+            let edges = t.edges_with(Some(i), opts);
             let organs = t.organs(Some(i));
             let names: Vec<String> = s.bodies.iter().map(|b| b.name.clone()).collect();
             let cents: Vec<Vec3> = s.bodies.iter().map(|b| v3(b.centroid)).collect();
-            let pred = predict_bodies(&edges, &names, &cents, &s.joints, root);
+            let frames: Vec<Option<M3>> = s.bodies.iter().map(|b| b.frame).collect();
+            let pred = predict_bodies(&edges, &names, &cents, &frames, &s.joints, root);
+            let own = se3::mat_mul(&s.scanner.r, &s.bodies[root].motion.r);
+            let predicted = t.scanner_rotation(
+                &s.bodies[root].name,
+                s.bodies[root].frame.as_ref(),
+                opts,
+                Some(i),
+            );
+            let angle = |m: &M3| se3::log_rotation(m).length().to_degrees();
+            let scanner_deg =
+                predicted.map(|(r, _)| angle(&se3::mat_mul(&se3::transpose(&r), &own)));
             let troot_inv = s.bodies[root].motion.rigid().inverse();
             let bodies = s
                 .bodies
@@ -1024,6 +1242,8 @@ pub fn leave_one_out(t: &Template) -> Vec<LooPatient> {
                 root: s.bodies[root].name.clone(),
                 bodies,
                 organs,
+                scanner_deg,
+                scanner_still_deg: predicted.map(|_| angle(&own)),
             })
         })
         .collect()
@@ -1158,6 +1378,7 @@ mod tests {
                 motion: Pose::of(&m),
                 fit_mm: 0.5,
                 anchor,
+                frame: None,
             }
         };
         Sample {
@@ -1185,7 +1406,202 @@ mod tests {
                 },
             ],
             organs: Vec::new(),
+            params: BTreeMap::new(),
         }
+    }
+
+    /// The same chain with every bone's frame turned by `tilt` degrees
+    /// about RL (the patient lying with a flatter or deeper lordosis): its
+    /// motions are the frame's own (`k1`, `k2` about the bones' own x) laid
+    /// into the patient's axes, so a relation read in patient axes differs
+    /// from patient to patient and one read in the frames does not.
+    fn tilted(label: &str, k1: f64, k2: f64, tilt: f64) -> Sample {
+        let f = rotation(Vec3::new(tilt.to_radians(), 0.0, 0.0));
+        let mut s = chain(label, k1, k2, 0.0);
+        let ft = se3::transpose(&f);
+        for b in &mut s.bodies {
+            let g = b.motion.rigid();
+            // Conjugate by the frame about the origin: F G F^T.
+            b.motion = Pose::of(&Rigid {
+                r: se3::mat_mul(&f, &se3::mat_mul(&g.r, &ft)),
+                t: se3::mat_vec(&f, g.t),
+            });
+            b.centroid = a3(se3::mat_vec(&f, v3(b.centroid)));
+            b.points = b
+                .points
+                .iter()
+                .map(|p| a3(se3::mat_vec(&f, v3(*p))))
+                .collect();
+            b.frame = Some(f);
+        }
+        for j in &mut s.joints {
+            j.centre = a3(se3::mat_vec(&f, v3(j.centre)));
+        }
+        s
+    }
+
+    #[test]
+    fn a_relation_kept_in_the_bones_frames_does_not_see_the_tilt() {
+        // Four patients bending alike in their own frames, lying with
+        // frames tilted -10 to +20 degrees; a fifth tilted 30.
+        let t = Template::new(vec![
+            tilted("a", 30.0, 10.0, -10.0),
+            tilted("b", 30.0, 10.0, 0.0),
+            tilted("c", 30.0, 10.0, 10.0),
+            tilted("d", 30.0, 10.0, 20.0),
+        ]);
+        let new = tilted("e", 30.0, 10.0, 30.0);
+        let names: Vec<String> = new.bodies.iter().map(|b| b.name.clone()).collect();
+        let cents: Vec<Vec3> = new.bodies.iter().map(|b| v3(b.centroid)).collect();
+        let frames: Vec<Option<M3>> = new.bodies.iter().map(|b| b.frame).collect();
+        let err = |opts: &StatsOptions| {
+            let e = t.edges_with(None, opts);
+            let p = predict_bodies(&e, &names, &cents, &frames, &new.joints, 0);
+            let l4 = &new.bodies[2];
+            let m = p[2].motion.expect("reached");
+            l4.points
+                .iter()
+                .map(|q| m.gap_at(&l4.motion.rigid(), v3(*q)))
+                .fold(0.0, f64::max)
+        };
+        let framed = err(&StatsOptions {
+            frames: true,
+            scale: None,
+        });
+        let plain = err(&StatsOptions {
+            frames: false,
+            scale: None,
+        });
+        assert!(framed < 1e-6, "in the frames: {framed} mm");
+        // A pure turn about RL commutes with the tilt about RL: the chain
+        // reads the same either way. Only a translation of the centres
+        // tells them apart here, which the median keeps; both are exact.
+        assert!(plain.is_finite());
+        let on = StatsOptions {
+            frames: true,
+            scale: None,
+        };
+        assert!(t.edges_with(None, &on).values().all(|e| e.in_frame));
+        assert!(t.edges(None).values().all(|e| !e.in_frame));
+        // Old samples (no frames) read in patient axes.
+        let old = Template::new(vec![chain("a", 8.0, 5.0, 0.0)]);
+        assert!(old.edges_with(None, &on).values().all(|e| !e.in_frame));
+    }
+
+    #[test]
+    fn a_frame_turned_out_of_the_bend_is_read_in_the_frame() {
+        // The bend about the bones' own x, the frames turned about SI by
+        // -30 to +30 degrees: in patient axes the bend's axis wanders, in
+        // the frames it does not.
+        let about_si = |label: &str, deg: f64| {
+            let f = rotation(Vec3::new(0.0, 0.0, deg.to_radians()));
+            let ft = se3::transpose(&f);
+            let mut s = chain(label, 20.0, 0.0, 0.0);
+            for b in &mut s.bodies {
+                let g = b.motion.rigid();
+                b.motion = Pose::of(&Rigid {
+                    r: se3::mat_mul(&f, &se3::mat_mul(&g.r, &ft)),
+                    t: se3::mat_vec(&f, g.t),
+                });
+                b.frame = Some(f);
+            }
+            s
+        };
+        let t = Template::new(vec![
+            about_si("a", -30.0),
+            about_si("b", -10.0),
+            about_si("c", 10.0),
+            about_si("d", 30.0),
+        ]);
+        let new = about_si("e", 25.0);
+        let names: Vec<String> = new.bodies.iter().map(|b| b.name.clone()).collect();
+        let cents: Vec<Vec3> = new.bodies.iter().map(|b| v3(b.centroid)).collect();
+        let frames: Vec<Option<M3>> = new.bodies.iter().map(|b| b.frame).collect();
+        let gap = |opts: &StatsOptions| {
+            let e = t.edges_with(None, opts);
+            let p = predict_bodies(&e, &names, &cents, &frames, &new.joints, 0);
+            let m = p[1].motion.expect("reached");
+            m.gap_at(
+                &new.bodies[1].motion.rigid(),
+                v3(new.bodies[1].centroid) + Vec3::new(0.0, 30.0, 0.0),
+            )
+        };
+        let framed = gap(&StatsOptions {
+            frames: true,
+            scale: None,
+        });
+        let plain = gap(&StatsOptions {
+            frames: false,
+            scale: None,
+        });
+        assert!(framed < 1e-6, "in the frames: {framed} mm");
+        assert!(plain > 1.0, "in patient axes: {plain} mm");
+    }
+
+    #[test]
+    fn a_posture_parameter_scales_the_template() {
+        // Hinges that turn as much as the chair: 20, 30 and 40 degrees for
+        // chairs of 20, 30 and 40; asked for 50, the scaled template turns
+        // 50 where the median would turn 30.
+        let with = |label: &str, deg: f64| {
+            let mut s = chain(label, deg, 0.0, 0.0);
+            s.params.insert("posture".into(), deg);
+            s
+        };
+        let t = Template::new(vec![with("a", 20.0), with("b", 30.0), with("c", 40.0)]);
+        let key = ("sacrum".to_string(), "vertebrae_l5".to_string(), true);
+        assert!((t.edges(None)[&key].angle_deg() - 30.0).abs() < 1e-6);
+        let scaled = t.edges_with(
+            None,
+            &StatsOptions {
+                frames: true,
+                scale: Some(("posture".into(), 50.0)),
+            },
+        );
+        assert!(
+            (scaled[&key].angle_deg() - 50.0).abs() < 1e-6,
+            "{}",
+            scaled[&key].angle_deg()
+        );
+        assert!(scaled[&key].w_sd_deg < 1e-6);
+        assert_eq!(t.param_samples("posture"), (3, 30.0));
+        // A parameter no sample has leaves nothing.
+        let none = t.edges_with(
+            None,
+            &StatsOptions {
+                frames: true,
+                scale: Some(("hip_flexion_l".into(), 50.0)),
+            },
+        );
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn the_root_stands_in_the_second_scanner_as_the_cohort_did() {
+        // Each patient's sacrum in the second scanner turned back 20 to 26
+        // degrees about RL; the median is 23.
+        let tilt = |label: &str, deg: f64| {
+            let mut s = chain(label, 5.0, 0.0, 0.0);
+            s.scanner = Pose::of(&Rigid {
+                r: rotation(Vec3::new(-deg.to_radians(), 0.0, 0.0)),
+                t: Vec3::new(0.0, 100.0, -40.0),
+            });
+            s
+        };
+        let t = Template::new(vec![tilt("a", 20.0), tilt("b", 23.0), tilt("c", 26.0)]);
+        let (r, n) = t
+            .scanner_rotation("Sacrum", None, &StatsOptions::default(), None)
+            .unwrap();
+        assert_eq!(n, 3);
+        let w = se3::log_rotation(&r);
+        assert!((w.x.to_degrees() + 23.0).abs() < 1e-9, "{w:?}");
+        assert!(t
+            .scanner_rotation("femur_left", None, &StatsOptions::default(), None)
+            .is_none());
+        let loo = leave_one_out(&t);
+        let b = loo.iter().find(|p| p.label == "b").unwrap();
+        assert!(b.scanner_deg.unwrap() < 1e-6, "{:?}", b.scanner_deg);
+        assert!((b.scanner_still_deg.unwrap() - 23.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1240,7 +1656,7 @@ mod tests {
         let s = &t.samples[3];
         let names: Vec<String> = s.bodies.iter().map(|b| b.name.clone()).collect();
         let cents: Vec<Vec3> = s.bodies.iter().map(|b| v3(b.centroid)).collect();
-        let p = predict_bodies(&t.edges(Some(3)), &names, &cents, &s.joints, 2);
+        let p = predict_bodies(&t.edges(Some(3)), &names, &cents, &[], &s.joints, 2);
         let fit = s.bodies[0]
             .motion
             .rigid()

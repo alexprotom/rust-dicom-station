@@ -43,6 +43,20 @@
 //! fold, it is halved until its Jacobian stays above
 //! [`MIN_RESIDUAL_JACOBIAN`], and the note says by how much.
 //!
+//! The residual can instead be fitted as a velocity directly
+//! ([`ResidualFit::Velocity`], [`super::residual`]): the image and the
+//! organs contoured on both states drive it ([`OrganInput`]; organs whose
+//! content changes follow, [`content_changes`]), and it is held back only
+//! about the nodes where the path would fold - nothing is scaled as a whole.
+//!
+//! **Cut faces** ([`FitOptions::cut_faces`]): the body fits are given where
+//! each scan has data, so the flat face a field of view cuts a bone with is
+//! no surface and the part one scan does not show is not fitted
+//! ([`crate::registration::shape`]'s covers). **Hinges**
+//! ([`BodyInput::hinge`]): a body that cannot be fitted on its own (a rib
+//! the scans cut) takes the motion of the body it hangs on (its vertebra)
+//! plus the small turn a fit seeded there finds.
+//!
 //! **Linear mode** walks a given end-to-end transform (`d = T(x) - x` on
 //! the lattice) or, with none given, the diffeomorphic model's own `Phi_1`,
 //! so the two modes share their end points and differ only in the path.
@@ -138,6 +152,67 @@ pub fn is_bone(name: &str) -> bool {
         && n[1..].parse::<u32>().is_ok()
 }
 
+/// What the words of [`content_changes`] are: organs whose content
+/// changes between two scans - filling, gas, contrast - so that their
+/// outline is no correspondence of the same tissue.
+pub const CONTENT_WORDS: [&str; 9] = [
+    "bladder", "stomach", "bowel", "colon", "duoden", "rectum", "esophag", "oesophag", "sigmoid",
+];
+
+/// Organs whose content changes between scans (a bladder filling, gas in
+/// the bowel, a stomach's meal): in the residual they follow the tissue
+/// about them and do not drive it, and the image does not drive inside
+/// them either.
+pub fn content_changes(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    CONTENT_WORDS.iter().any(|w| n.contains(w))
+}
+
+/// Organs of the abdominal or thoracic cavity (the viscera), which slide
+/// along the body wall: what the residual's sliding option splits off.
+pub fn is_visceral(name: &str) -> bool {
+    const WORDS: [&str; 14] = [
+        "lung",
+        "liver",
+        "spleen",
+        "kidney",
+        "pancrea",
+        "gallbladder",
+        "heart",
+        "adrenal",
+        "prostate",
+        "uterus",
+        "stomach",
+        "bowel",
+        "colon",
+        "duoden",
+    ];
+    let n = name.trim().to_ascii_lowercase();
+    WORDS.iter().any(|w| n.contains(w)) || content_changes(&n)
+}
+
+/// The rib's number in TotalSegmentator's names (`rib_left_5`) and a
+/// clinical scheme's (`Rib05_L`); `None` for anything else.
+pub fn rib_number(name: &str) -> Option<u32> {
+    let n = name.trim().to_ascii_lowercase();
+    let rest = n.strip_prefix("rib")?;
+    let digits: String = rest
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let k: u32 = digits.parse().ok()?;
+    (1..=12).contains(&k).then_some(k)
+}
+
+/// A hinged body (a rib on its vertebra) whose own fit turns further than
+/// this from its parent's motion, degrees, takes the parent's motion.
+pub const HINGE_MAX_DEG: f64 = 12.0;
+
+/// The same for how far its joint end moves from where the parent's
+/// motion puts it, mm.
+pub const HINGE_MAX_MM: f64 = 4.0;
+
 /// One rigid body as both images of a segment have it.
 #[derive(Clone)]
 pub struct BodyInput {
@@ -147,7 +222,47 @@ pub struct BodyInput {
     pub fixed: BoxedMask,
     /// On the same grid, at the end state.
     pub moving: BoxedMask,
+    /// The body it hangs on (a rib's vertebra): when its own fit is poor,
+    /// or it is `hinge_only`, it takes that body's motion plus the small
+    /// turn a fit seeded there finds ([`HINGE_MAX_DEG`]), rather than being
+    /// left out.
+    pub hinge: Option<String>,
+    /// Not fitted on its own at all (the scans saw different parts of it):
+    /// only hinged.
+    pub hinge_only: bool,
 }
+
+/// A structure contoured on both states that is no rigid body: what the
+/// velocity residual's organ term reads ([`super::residual`]).
+#[derive(Clone)]
+pub struct OrganInput {
+    pub name: String,
+    /// On the segment's grid, at the start state and at the end state.
+    pub fixed: BoxedMask,
+    pub moving: BoxedMask,
+    /// Asked to follow only (besides [`content_changes`]).
+    pub follow: bool,
+}
+
+/// How the residual layer is fitted.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResidualFit {
+    /// A B-spline registration of the images (the request's `RegParams`),
+    /// its displacement turned into a velocity by the logarithm and scaled
+    /// as a whole until it does not fold.
+    BSpline,
+    /// The velocity fitted directly, by the image and the organs, held
+    /// back only where it would fold ([`super::residual`]).
+    Velocity(super::residual::VelocityParams),
+}
+
+/// An organ smaller than this, cm3, does not drive the residual.
+pub const MIN_ORGAN_CM3: f64 = 2.0;
+
+/// An organ whose two contoured volumes differ by more than this share of
+/// the larger does not drive the residual: either its content changed or
+/// the two segmentations disagree.
+pub const MAX_ORGAN_VOLUME_CHANGE: f64 = 0.3;
 
 /// One body's motion and how well it fitted.
 #[derive(Clone, Debug)]
@@ -196,6 +311,19 @@ pub struct FitOptions {
     /// structure): the residual is fitted inside it, grown by
     /// [`BODY_MARGIN_MM`]. `None`: wherever the scans overlap.
     pub body: Option<BoxedMask>,
+    /// The patient at the end state, for the outline term of the velocity
+    /// residual.
+    pub body_end: Option<BoxedMask>,
+    /// Where the start state's scan has an image, on the segment's grid.
+    pub cover_start: Option<BoxedMask>,
+    /// The body fits leave out the faces the scans' fields of view cut and
+    /// the points either scan does not see ([`shape`]'s covers; needs
+    /// `cover` and `cover_start`).
+    pub cut_faces: bool,
+    /// How the residual is fitted.
+    pub residual_fit: ResidualFit,
+    /// The structures contoured on both states that are no bodies.
+    pub organs: Vec<OrganInput>,
 }
 
 impl Default for FitOptions {
@@ -209,6 +337,11 @@ impl Default for FitOptions {
             keep_weights: false,
             cover: None,
             body: None,
+            body_end: None,
+            cover_start: None,
+            cut_faces: false,
+            residual_fit: ResidualFit::BSpline,
+            organs: Vec::new(),
         }
     }
 }
@@ -262,22 +395,60 @@ pub fn residual_region(
 /// of that width about it holds.
 fn fade_outside(d: &mut Field, grid: &Grid, region: &[u8], width_mm: f64) {
     use rayon::prelude::*;
+    let k = region_share(&d.lattice, grid, region, width_mm);
+    d.d.par_iter_mut()
+        .zip(k.par_iter())
+        .for_each(|(v, &k)| *v = *v * k);
+}
+
+/// Per lattice node, the share of `region` (on `grid`) a Gaussian of
+/// `width_mm` about it holds, in `[0, 1]`; 0 off the grid.
+pub fn region_share(lattice: &Lattice, grid: &Grid, region: &[u8], width_mm: f64) -> Vec<f64> {
+    use rayon::prelude::*;
     let f: Vec<f32> = region.iter().map(|&v| f32::from(v.min(1))).collect();
     let w = crate::morphology::blur_mm(&f, grid.dims, grid.spacing, width_mm);
-    let lattice = d.lattice.clone();
     let [nx, ny, _] = grid.dims;
-    d.d.par_iter_mut().enumerate().for_each(|(n, v)| {
-        let c = grid.patient_to_voxel(lattice.node(n));
-        let inside = (0..3).all(|a| c[a] >= -0.5 && c[a] <= grid.dims[a] as f64 - 0.5);
-        let k = if inside {
+    (0..lattice.len())
+        .into_par_iter()
+        .map(|n| {
+            let c = grid.patient_to_voxel(lattice.node(n));
+            let inside = (0..3).all(|a| c[a] >= -0.5 && c[a] <= grid.dims[a] as f64 - 0.5);
+            if !inside {
+                return 0.0;
+            }
             let [i, j, kk] =
                 [0, 1, 2].map(|a| (c[a].round().max(0.0) as usize).min(grid.dims[a] - 1));
-            w[(kk * ny + j) * nx + i] as f64
-        } else {
-            0.0
-        };
-        *v = *v * k.clamp(0.0, 1.0);
+            (w[(kk * ny + j) * nx + i] as f64).clamp(0.0, 1.0)
+        })
+        .collect()
+}
+
+/// Does a set voxel of `mask` have a face neighbour off the grid or
+/// outside `cover`? (A structure cut by a scan's field of view.)
+pub fn touches_uncovered(mask: &BoxedMask, cover: Option<&BoxedMask>, dims: [usize; 3]) -> bool {
+    let mut cut = false;
+    mask.for_each_set(|i, j, k| {
+        if cut {
+            return;
+        }
+        let ijk = [i, j, k];
+        for a in 0..3 {
+            for s in [-1i64, 1] {
+                let q = ijk[a] as i64 + s;
+                if q < 0 || q >= dims[a] as i64 {
+                    cut = true;
+                    return;
+                }
+                let mut nb = ijk;
+                nb[a] = q as usize;
+                if cover.is_some_and(|c| !c.get(nb[0], nb[1], nb[2])) {
+                    cut = true;
+                    return;
+                }
+            }
+        }
     });
+    cut
 }
 
 /// Centroid and covariance of a mask's voxels, patient mm, in scan order.
@@ -355,7 +526,29 @@ pub fn fit_body(
     opts: &FitOptions,
     p: &Progress,
 ) -> Result<FittedBody> {
-    fit_pair(fixed, moving, body, opts.points_per_structure, p)
+    fit_pair_in(
+        fixed,
+        moving,
+        body,
+        opts.points_per_structure,
+        &covers_of(opts),
+        None,
+        p,
+    )
+}
+
+/// The two scans' covers as the body fits take them, when asked to leave
+/// the cut faces out.
+pub type Covers = Option<[Arc<Vec<u8>>; 2]>;
+
+fn covers_of(opts: &FitOptions) -> Covers {
+    if !opts.cut_faces {
+        return None;
+    }
+    let (Some(a), Some(b)) = (&opts.cover_start, &opts.cover) else {
+        return None;
+    };
+    Some([Arc::new(a.mask()), Arc::new(b.mask())])
 }
 
 /// [`fit_body`] with the two masks each on its own image's grid: what the
@@ -365,6 +558,22 @@ pub fn fit_pair(
     moving: &Volume,
     body: &BodyInput,
     points_per_structure: usize,
+    p: &Progress,
+) -> Result<FittedBody> {
+    fit_pair_in(fixed, moving, body, points_per_structure, &None, None, p)
+}
+
+/// [`fit_pair`] with the scans' covers (each on its image's grid: the
+/// faces they cut are no surface), and with a start (`seed`) in place of
+/// the centroids and the principal axes: a rib's fit from its vertebra's
+/// motion.
+pub fn fit_pair_in(
+    fixed: &Volume,
+    moving: &Volume,
+    body: &BodyInput,
+    points_per_structure: usize,
+    covers: &Covers,
+    seed: Option<Rigid>,
     p: &Progress,
 ) -> Result<FittedBody> {
     let grid = fixed.grid();
@@ -379,6 +588,8 @@ pub fn fit_pair(
     let base = shape::ShapeRequest {
         pairs: vec![pair],
         points_per_structure,
+        fixed_cover: covers.as_ref().map(|c| c[0].clone()),
+        moving_cover: covers.as_ref().map(|c| c[1].clone()),
         ..shape::ShapeRequest::default()
     };
     let quiet = Progress::default();
@@ -390,7 +601,7 @@ pub fn fit_pair(
         req.seed = seed.map(|g| g.to_transform(Vec3::ZERO));
         shape::register(fixed, moving, &req, &quiet)
     };
-    let mut best = run(None).with_context(|| format!("fitting '{}'", body.name))?;
+    let mut best = run(seed).with_context(|| format!("fitting '{}'", body.name))?;
     let mut seeded = false;
     let score = |o: &shape::ShapeOutcome| {
         o.report
@@ -398,11 +609,12 @@ pub fn fit_pair(
             .first()
             .map_or(f64::INFINITY, |l| l.rms_after_mm)
     };
-    if best
-        .report
-        .lines
-        .first()
-        .is_none_or(|l| l.mean_after_mm > GOOD_FIT_MM)
+    if seed.is_none()
+        && best
+            .report
+            .lines
+            .first()
+            .is_none_or(|l| l.mean_after_mm.is_nan() || l.mean_after_mm > GOOD_FIT_MM)
     {
         // A start from the principal axes must beat the local fit clearly:
         // on a nearly symmetric body (a rib, a short piece of a long bone
@@ -453,6 +665,68 @@ pub fn anchor_body(body: &BodyInput, grid: &Grid) -> FittedBody {
     }
 }
 
+/// A body hung on `parent` (a rib on its vertebra; see
+/// [`BodyInput::hinge`]): fitted from the parent's motion with the cut
+/// faces left out, and kept when it turns at most [`HINGE_MAX_DEG`] from
+/// the parent and moves its joint end - its voxel nearest the parent's
+/// centroid - at most [`HINGE_MAX_MM`], fitting as a rigid body does; else
+/// the parent's motion exactly. The flag says which.
+fn hinge_body(
+    fixed: &Volume,
+    moving: &Volume,
+    b: &BodyInput,
+    parent: &FittedBody,
+    opts: &FitOptions,
+    p: &Progress,
+) -> Result<(FittedBody, bool)> {
+    let grid = fixed.grid();
+    let covers = covers_of(&FitOptions {
+        cut_faces: true,
+        organs: Vec::new(),
+        ..opts.clone()
+    });
+    let f = fit_pair_in(
+        fixed,
+        moving,
+        b,
+        opts.points_per_structure,
+        &covers,
+        Some(parent.motion),
+        p,
+    )
+    .with_context(|| format!("fitting '{}' on '{}'", b.name, parent.name))?;
+    let (mut head, mut near) = (None, f64::INFINITY);
+    b.fixed.for_each_set(|i, j, k| {
+        let x = grid.voxel_to_patient(i as f64, j as f64, k as f64);
+        let d = (x - parent.centroid).length();
+        if d < near {
+            near = d;
+            head = Some(x);
+        }
+    });
+    let rel = f.motion.then(&parent.motion.inverse());
+    let drift = head.map_or(f64::INFINITY, |h| (rel.map(h) - h).length());
+    let poor = f.mean_after_mm.is_nan()
+        || f.mean_after_mm > POOR_FIT_MM
+        || f.dice_after.is_some_and(|d| d < POOR_FIT_DICE);
+    if !poor && rel.angle_deg() <= HINGE_MAX_DEG && drift <= HINGE_MAX_MM {
+        return Ok((f, true));
+    }
+    // The distances before the fit are those at the parent's motion.
+    Ok((
+        FittedBody {
+            motion: parent.motion,
+            xi: parent.xi,
+            mean_after_mm: f.mean_before_mm,
+            rms_after_mm: f.mean_before_mm,
+            dice_after: None,
+            seeded: false,
+            ..f
+        },
+        false,
+    ))
+}
+
 /// Fit the segment from `fixed` (the start state) to `moving` (the end
 /// state), both on one grid in the anchor frame.
 #[allow(clippy::too_many_arguments)]
@@ -473,6 +747,7 @@ pub fn fit_segment(
 
     // ---- layer 1: the bodies ----
     let mut fitted = Vec::with_capacity(bodies.len());
+    let mut hinged: Vec<&BodyInput> = Vec::new();
     let n_b = bodies.len().max(1);
     for (i, b) in bodies.iter().enumerate() {
         p.report(
@@ -483,6 +758,10 @@ pub fn fit_segment(
             notes.push(format!("{}: empty on one state, left out", b.name));
             continue;
         }
+        if b.hinge_only && b.hinge.is_some() {
+            hinged.push(b);
+            continue;
+        }
         let f = if anchor.is_some_and(|a| a.eq_ignore_ascii_case(&b.name)) {
             anchor_body(b, &grid)
         } else {
@@ -491,6 +770,10 @@ pub fn fit_segment(
         let poor_dice = f.dice_after.is_some_and(|d| d < POOR_FIT_DICE);
         // A fit with no number (NaN) is no better than a poor one.
         let poor_fit = f.mean_after_mm.is_nan() || f.mean_after_mm > POOR_FIT_MM;
+        if !f.anchor && (poor_fit || poor_dice) && b.hinge.is_some() {
+            hinged.push(b);
+            continue;
+        }
         if !f.anchor && (poor_fit || poor_dice) {
             notes.push(format!(
                 "{}: left out of the rigid bodies - its best fit leaves the surfaces {:.1} mm \
@@ -516,6 +799,42 @@ pub fn fit_segment(
                 }
             ));
         }
+        fitted.push(f);
+    }
+    // Hinged bodies: a rib the scans cut, on its vertebra.
+    for b in hinged {
+        let Some(parent) = b
+            .hinge
+            .as_ref()
+            .and_then(|h| fitted.iter().find(|f| f.name.eq_ignore_ascii_case(h)))
+            .cloned()
+        else {
+            notes.push(format!(
+                "{}: left out of the rigid bodies - not one rigid body on these two scans, and \
+                 the body it hangs on is not fitted",
+                b.name
+            ));
+            continue;
+        };
+        if p.cancelled() {
+            bail!("posture model {}", progress::CANCELLED);
+        }
+        let (f, own) = hinge_body(fixed, moving, b, &parent, opts, p)?;
+        notes.push(format!(
+            "{}: hinged on {}{}",
+            f.name,
+            parent.name,
+            if own {
+                format!(
+                    " plus a turn of {:.1} deg (surfaces {:.2} mm)",
+                    f.motion.then(&parent.motion.inverse()).angle_deg(),
+                    f.mean_after_mm
+                )
+            } else {
+                " (its motion exactly: its own fit turned or moved more than a hinge does)"
+                    .to_string()
+            }
+        ));
         fitted.push(f);
     }
 
@@ -547,7 +866,44 @@ pub fn fit_segment(
 
     // ---- layer 3: the residual ----
     let mut residual = None;
-    if let Some(params) = &opts.residual {
+    if let (Some(_), ResidualFit::Velocity(vp)) = (&opts.residual, &opts.residual_fit) {
+        p.report(0.7, "Residual velocity");
+        let blend_fwd = velocity.exp(1.0);
+        let step = lattice.min_spacing();
+        let region = residual_region(
+            &grid,
+            &blend_fwd,
+            opts.cover.as_ref(),
+            opts.body.as_ref(),
+            step,
+        );
+        {
+            p.set_phase(0.7, 0.25);
+            let (u, line) = velocity_residual(
+                fixed,
+                moving,
+                &blend_fwd,
+                &velocity.exp(0.5),
+                region.as_deref(),
+                &on_lattice,
+                lattice,
+                opts,
+                vp,
+                p,
+            )?;
+            p.set_phase(0.0, 1.0);
+            notes.push(format!(
+                "residual: velocity by log-domain demons{}, {line}",
+                if region.is_some() {
+                    ", within the part both scans cover"
+                } else {
+                    ""
+                },
+            ));
+            residual = (!u.is_zero()).then_some(u);
+        }
+    }
+    if let (Some(params), ResidualFit::BSpline) = (&opts.residual, &opts.residual_fit) {
         p.report(0.7, "Residual deformation");
         let blend_fwd = velocity.exp(1.0);
         let pulled = super::apply::resample(moving, &grid, |x| blend_fwd.map(x));
@@ -647,6 +1003,105 @@ pub fn fit_segment(
         curves,
         notes,
     })
+}
+
+/// The velocity residual of a segment ([`super::residual`]): the bones held
+/// still on their nodes grown by one, free two nodes further; the region's
+/// share about each node; the organs with their weights - an organ drives
+/// when its content does not change ([`content_changes`]), it is not asked
+/// to follow, neither scan cuts it, it is [`MIN_ORGAN_CM3`] or more and its
+/// two volumes agree within [`MAX_ORGAN_VOLUME_CHANGE`], weighted by the
+/// square of their ratio (its contour's reliability); the outline when both
+/// states have one.
+#[allow(clippy::too_many_arguments)]
+fn velocity_residual(
+    fixed: &Volume,
+    moving: &Volume,
+    blend: &Field,
+    half: &Field,
+    region: Option<&[u8]>,
+    on_lattice: &[BodyOnLattice],
+    lattice: &Lattice,
+    opts: &FitOptions,
+    vp: &super::residual::VelocityParams,
+    p: &Progress,
+) -> Result<(Svf, String)> {
+    use super::residual;
+    let grid = fixed.grid();
+    let step = lattice.min_spacing();
+    let mut own = vec![0u8; lattice.len()];
+    for b in on_lattice {
+        for (o, &v) in own.iter_mut().zip(&b.own) {
+            *o |= v;
+        }
+    }
+    // Held on the bones' own nodes, free two nodes beyond (a smoothstep):
+    // a velocity that fell to nothing across one cell would shear the
+    // tissue beside every bone and invert badly there.
+    let still: Vec<f32> = polyrigid::distances(&own, lattice)
+        .iter()
+        .map(|&d| {
+            let x = (1.0 - d as f64 / (2.0 * step)).clamp(0.0, 1.0);
+            (x * x * (3.0 - 2.0 * x)) as f32
+        })
+        .collect();
+    let keep = region.map(|m| region_share(lattice, &grid, m, 2.0 * step));
+    let voxel = grid.voxel_cm3();
+    let organs: Vec<residual::Organ> = opts
+        .organs
+        .iter()
+        .filter_map(|o| {
+            let (vf, vm) = (
+                o.fixed.count() as f64 * voxel,
+                o.moving.count() as f64 * voxel,
+            );
+            if vf <= 0.0 || vm <= 0.0 {
+                return None;
+            }
+            let content = content_changes(&o.name);
+            let cut = touches_uncovered(&o.fixed, opts.cover_start.as_ref(), grid.dims)
+                || touches_uncovered(&o.moving, opts.cover.as_ref(), grid.dims);
+            let ratio = vf.min(vm) / vf.max(vm);
+            let drives = !content
+                && !o.follow
+                && !cut
+                && vf.min(vm) >= MIN_ORGAN_CM3
+                && 1.0 - ratio <= MAX_ORGAN_VOLUME_CHANGE;
+            Some(residual::Organ {
+                name: o.name.clone(),
+                fixed: o.fixed.clone(),
+                moving: o.moving.clone(),
+                weight: if drives { ratio * ratio } else { 0.0 },
+                content,
+                visceral: is_visceral(&o.name),
+            })
+        })
+        .collect();
+    let outline = match (&opts.body, &opts.body_end) {
+        (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => Some(residual::Organ {
+            name: "outline".into(),
+            fixed: a.clone(),
+            moving: b.clone(),
+            weight: 1.0,
+            content: false,
+            visceral: false,
+        }),
+        _ => None,
+    };
+    let inp = residual::Inputs {
+        grid: &grid,
+        fixed,
+        moving,
+        blend,
+        blend_half: Some(half),
+        region,
+        organs: &organs,
+        outline: outline.as_ref(),
+        still: &still,
+        keep: keep.as_deref(),
+    };
+    let (u, rep) = residual::fit(&inp, lattice, vp, p)?;
+    Ok((u, rep.line()))
 }
 
 fn velocity_or_zero(v: Svf, lattice: &Lattice) -> Svf {

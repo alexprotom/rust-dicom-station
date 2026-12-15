@@ -1525,3 +1525,984 @@ fn another_image_is_carried_into_the_second_scan_as_its_own_modality() {
     assert_eq!(get(tags::ECHO_TIME), "90");
     assert_eq!(get(tags::RESCALE_TYPE), "US");
 }
+
+/// Plan 13.4 item 7: the first state's outline (BODY) carried to the end of
+/// a large turn near the end of the scan - the phantom's lower segment
+/// flexed 40 degrees, cut by the scan's lower edge - drawn on the model's
+/// sagittal and coronal planes. Pushed through the path, each contour of
+/// the turned segment tilts out of its slice; drawn as if it lay on one,
+/// each became a line across the view (a cap at its mean slice, the slices
+/// above and below judged by its first point). Drawn linked, a level
+/// stroke longer than a few pixels is only where the outline really ends:
+/// the top of the scan, which the anchored upper segment keeps level, and
+/// on the coronal plane the turned end, cut level by it.
+#[test]
+fn a_carried_outline_turned_near_the_scan_s_end_draws_no_lines_across() {
+    use rust_dicom_station::render::PreparedRoi;
+    use rust_dicom_station::volume::ViewPlane;
+    let pair = gen_test_data::articulated_pair(&ArticulatedParams::default());
+    let o = run(&pair, Mode::Diffeomorphic);
+    let frame = o.model.frame(o.model.span());
+    let set = apply::carry_structure_set(&pair[0].structure_sets[0], &frame.forward, "t".into());
+    let body = set.rois.iter().find(|r| r.name == "BODY").unwrap();
+    let vol = &o.images[0];
+    let prepared = PreparedRoi::new(vol, body);
+    assert!(
+        prepared.is_linked(),
+        "the turned contours leave their slices"
+    );
+    for (plane, slice) in [
+        (ViewPlane::Sagittal, vol.dims[0] / 2),
+        (ViewPlane::Coronal, vol.dims[1] / 2),
+    ] {
+        let g = prepared.on_plane(vol, plane, slice);
+        assert!(!g.segments.is_empty(), "{plane:?}: nothing drawn");
+        let (top, bottom) = g
+            .segments
+            .iter()
+            .flat_map(|(a, b)| [a[1], b[1]])
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(t, b), y| {
+                (t.min(y), b.max(y))
+            });
+        let across: Vec<_> = g
+            .segments
+            .iter()
+            .filter(|(a, b)| (a[1] - b[1]).abs() < 0.05 && (a[0] - b[0]).abs() > 6.0)
+            .filter(|(a, _)| a[1] - top > 1.5 && bottom - a[1] > 1.5)
+            .collect();
+        assert!(
+            across.is_empty(),
+            "{plane:?}: {} level lines across between the ends, e.g. {:?}",
+            across.len(),
+            across.first()
+        );
+    }
+}
+
+/// A carried image between the states lies in the anchor frame on its own
+/// grid, at a state exactly where `carry_to_state` puts it there (the first
+/// state's frame), and half way it is neither end.
+#[test]
+fn a_carried_image_between_the_states_is_on_its_way() {
+    use rust_dicom_station::workflow::posture::{carry_to_state, carry_to_time};
+    let pair = gen_test_data::articulated_pair(&ArticulatedParams::default());
+    let o = run(&pair, Mode::Diffeomorphic);
+    let t = rust_dicom_station::registration::Transform3::rigid_only(
+        rust_dicom_station::registration::RigidTransform::identity(
+            rust_dicom_station::geometry::Vec3::ZERO,
+        ),
+    );
+    let other = &pair[0].volume;
+    let for_a = other.frame_of_reference_uid.clone();
+    let at0 = carry_to_time(&o.model, other, &t, 0.0, &for_a).unwrap();
+    let s0 = carry_to_state(&o.model, other, &t, 0, &for_a).unwrap();
+    assert_eq!(at0.dims, other.dims);
+    assert_eq!(at0.data, s0.data, "at the first state: the same image");
+    let half = carry_to_time(&o.model, other, &t, 0.5, &for_a).unwrap();
+    let end = carry_to_time(&o.model, other, &t, 1.0, &for_a).unwrap();
+    let differ = |a: &rust_dicom_station::volume::Volume,
+                  b: &rust_dicom_station::volume::Volume| {
+        a.data.iter().zip(&b.data).filter(|(x, y)| x != y).count()
+    };
+    let (d0, d1) = (differ(&half, &at0), differ(&half, &end));
+    assert!(
+        d0 > 1000 && d1 > 1000,
+        "half way differs from both ends: {d0} {d1}"
+    );
+    // Past the end is the end.
+    let past = carry_to_time(&o.model, other, &t, 7.0, &for_a).unwrap();
+    assert_eq!(past.data, end.data);
+}
+
+/// An MR as the first state of a prediction (plan row *supine MR only*):
+/// the template's cohort named its bones as TG-263 does (`Bone_Pelvic_L`,
+/// `Femur_L`, `Bladder`), the MR's come from TotalSegmentator MR
+/// (`hip_left`, `femur_left`, `urinary_bladder`) and its values are an MR's
+/// (bone dark, fluid bright, air 0). Under its own names the template knows
+/// none of its bones; read as the template's (`predict_named`), the hinge
+/// turns the cohort's 40 degrees and the image predicted is the MR's own,
+/// moved.
+#[test]
+fn an_mr_named_the_model_s_way_is_predicted_from_a_cohort_named_another() {
+    use rust_dicom_station::posture::template::{Sample, Template};
+    use rust_dicom_station::workflow::posture::predict;
+    use rust_dicom_station::workflow::posture_mr::predict_named;
+    let cohort = |n: &str| {
+        match n {
+            "BONE_UPPER" => "Bone_Pelvic_L",
+            "BONE_LOWER" => "Femur_L",
+            "ORGAN" => "Bladder",
+            o => o,
+        }
+        .to_string()
+    };
+    let mut samples: Vec<Sample> = Vec::new();
+    for (i, angle) in [35.0, 40.0, 45.0].into_iter().enumerate() {
+        let pair = gen_test_data::articulated_pair(&ArticulatedParams {
+            angle_deg: angle,
+            ..ArticulatedParams::default()
+        });
+        let req = PostureRequest {
+            sample: true,
+            ..request(Mode::Diffeomorphic)
+        };
+        let o = build(&states(&pair), &req, &Progress::default()).expect("the model builds");
+        let mut s = o.sample.expect("a pair asked for its sample");
+        s.label = format!("p{i}");
+        s.anchor = cohort(&s.anchor);
+        for b in &mut s.bodies {
+            b.name = cohort(&b.name);
+        }
+        for j in &mut s.joints {
+            j.a = cohort(&j.a);
+            j.b = cohort(&j.b);
+        }
+        for g in &mut s.organs {
+            g.name = cohort(&g.name);
+        }
+        samples.push(s);
+    }
+    let t = Template::new(samples);
+
+    // The MR: the first state of a new phantom with an MR's values and the
+    // model's names.
+    let pair = gen_test_data::articulated_pair(&ArticulatedParams::default());
+    let mut mr = pair[0].clone();
+    for roi in &mut mr.structure_sets[0].rois {
+        roi.name = match roi.name.as_str() {
+            "BONE_UPPER" => "hip_left",
+            "BONE_LOWER" => "femur_left",
+            "ORGAN" => "urinary_bladder",
+            o => o,
+        }
+        .to_string();
+    }
+    let mut v = (*mr.volume).clone();
+    for x in &mut v.data {
+        *x = match *x {
+            -1000 => 0,
+            800 => 120,
+            10 => 900,
+            _ => 450,
+        };
+    }
+    (v.min_value, v.max_value) = (0, 900);
+    mr.volume = Arc::new(v);
+    mr.series[0].modality = "MR".into();
+    let st = StateInput {
+        label: "MR".into(),
+        study: &mr,
+        structure_set: None,
+        posture: None,
+    };
+    let req = request(Mode::Diffeomorphic);
+    let err = predict(&st, &t, &req, true, &Progress::default())
+        .err()
+        .expect("the template knows no bone by the MR's names");
+    assert!(format!("{err:#}").contains("knows by name"), "{err:#}");
+
+    let (o, names) =
+        predict_named(&st, &t, &req, true, &Progress::default()).expect("the prediction builds");
+    assert_eq!(names.name_of("hip_left"), "Bone_Pelvic_L");
+    assert_eq!(names.name_of("femur_left"), "Femur_L");
+    assert_eq!(names.name_of("urinary_bladder"), "Bladder");
+    assert_eq!(names.unknown, vec!["BODY".to_string()]);
+    assert!(
+        o.model.provenance[0].contains("hip_left -> Bone_Pelvic_L"),
+        "{:?}",
+        o.model.provenance
+    );
+    assert_eq!(
+        mr.structure_sets[0].rois[1].name, "hip_left",
+        "the scan itself keeps its names"
+    );
+    let (up, low) = (
+        o.model.body_pose("Bone_Pelvic_L", 1.0).expect("the hip"),
+        o.model.body_pose("Femur_L", 1.0).expect("the femur"),
+    );
+    let rel = low.then(&up.inverse());
+    assert!(
+        (rel.angle_deg() - 40.0).abs() < 2.5,
+        "hinge {} deg",
+        rel.angle_deg()
+    );
+    // The image predicted is the MR's: its values, the lower bone turned.
+    let (a, b) = (&o.images[0], &o.images[1]);
+    assert!(a.data.iter().chain(&b.data).all(|x| (0..=900).contains(x)));
+    let moved = a
+        .data
+        .iter()
+        .zip(&b.data)
+        .filter(|(x, y)| (**x as f32 - **y as f32).abs() > 200.0)
+        .count();
+    assert!(moved > 100, "{moved} voxels changed");
+}
+
+/// After the bones, the soft tissue (plan row *prostate / bladder*): the
+/// phantom's organ lies 8 mm further forward in the second scan than its
+/// bone carries it (a bladder that filled), so the first state's image
+/// carried there by the model has it 8 mm off. Laid onto the second scan's
+/// contour of it by its own contour (`refine_soft_tissue`), the carried
+/// organ lands on it, and the image away from it is not touched.
+#[test]
+fn the_carried_soft_tissue_is_laid_onto_the_second_scan_s_contours() {
+    use rust_dicom_station::geometry::Vec3;
+    use rust_dicom_station::registration::{RigidTransform, Transform3};
+    use rust_dicom_station::segmentation::{mask_to_roi, rasterize_roi, Segmentation};
+    use rust_dicom_station::volume::{Grid, Volume};
+    use rust_dicom_station::workflow::posture::{carry_to_state, carry_to_state_through};
+    use rust_dicom_station::workflow::posture_mr::{refine_soft_tissue, SoftTissue};
+    let params = ArticulatedParams {
+        organ_r: [12.0, 12.0],
+        ..ArticulatedParams::default()
+    };
+    let mut pair = gen_test_data::articulated_pair(&params);
+    // The second scan's organ, four rows (8 mm) on.
+    let organ_b = {
+        let b = &mut pair[1];
+        let grid = b.volume.grid();
+        let ss = &mut b.structure_sets[0];
+        let i = ss.rois.iter().position(|r| r.name == "ORGAN").unwrap();
+        let m = rasterize_roi(&grid, &ss.rois[i]).unwrap();
+        let [nx, ny, nz] = grid.dims;
+        let mut shifted = vec![0u8; m.len()];
+        for k in 0..nz {
+            for j in 0..ny - 4 {
+                for x in 0..nx {
+                    shifted[(k * ny + j + 4) * nx + x] = m[(k * ny + j) * nx + x];
+                }
+            }
+        }
+        let seg = Segmentation::from_mask("ORGAN".into(), ss.rois[i].color, grid.dims, shifted);
+        let mut roi = mask_to_roi(&seg, &grid, ss.rois[i].number);
+        roi.roi_type = ss.rois[i].roi_type.clone();
+        ss.rois[i] = roi;
+        rasterize_roi(&grid, &ss.rois[i]).unwrap()
+    };
+    let o = run(&pair, Mode::Diffeomorphic);
+    let id = Transform3::rigid_only(RigidTransform::identity(Vec3::ZERO));
+    let for_b = pair[1].volume.frame_of_reference_uid.clone();
+    let opts = SoftTissue {
+        structures: vec!["organ".into(), "Rectum".into()],
+        ..SoftTissue::default()
+    };
+    let fit = refine_soft_tissue(
+        &o.model,
+        &pair[0],
+        None,
+        &id,
+        1,
+        &pair[1],
+        None,
+        &opts,
+        &Progress::default(),
+    )
+    .expect("the soft tissue is laid");
+    assert_eq!(fit.pairs, vec![("ORGAN".to_string(), "ORGAN".to_string())]);
+    assert_eq!(fit.missing, vec!["Rectum".to_string()]);
+    let l = &fit.lines[0];
+    eprintln!("{}", fit.line());
+    assert!(
+        l.mean_before_mm > 3.0 && l.mean_after_mm < 1.0,
+        "{}",
+        l.line()
+    );
+
+    // The first state's organ carried with and without it, against the
+    // second scan's.
+    let centre = |mask: &[u8], g: &Grid| {
+        let (mut s, mut n) = (Vec3::ZERO, 0.0);
+        let [nx, ny, _] = g.dims;
+        for (idx, &m) in mask.iter().enumerate() {
+            if m != 0 {
+                let (i, j, k) = (idx % nx, (idx / nx) % ny, idx / (nx * ny));
+                s = s + g.voxel_to_patient(i as f64, j as f64, k as f64);
+                n += 1.0;
+            }
+        }
+        s * (1.0 / n)
+    };
+    let truth = centre(&organ_b, &pair[1].volume.grid());
+    let ga = pair[0].volume.grid();
+    let roi_a = pair[0].structure_sets[0]
+        .rois
+        .iter()
+        .find(|r| r.name == "ORGAN")
+        .unwrap();
+    let mut img: Volume = (*pair[0].volume).clone();
+    img.data = rasterize_roi(&ga, roi_a)
+        .unwrap()
+        .iter()
+        .map(|&m| if m != 0 { 1000 } else { 0 })
+        .collect();
+    (img.min_value, img.max_value) = (0, 1000);
+    let inside = |v: &Volume| -> Vec<u8> { v.data.iter().map(|&x| u8::from(x >= 500)).collect() };
+    let before = carry_to_state(&o.model, &img, &id, 1, &for_b).unwrap();
+    let after =
+        carry_to_state_through(&o.model, &img, &id, 1, &for_b, Some(&fit.transform)).unwrap();
+    let (e0, e1) = (
+        (centre(&inside(&before), &before.grid()) - truth).length(),
+        (centre(&inside(&after), &after.grid()) - truth).length(),
+    );
+    assert!(
+        e0 > 6.0 && e1 < 1.5,
+        "organ centroid {e0:.2} mm after the bones, {e1:.2} mm after the soft tissue"
+    );
+
+    // The image far from the organ: as the bones carried it.
+    let (i0, i1) = (
+        carry_to_state(&o.model, &pair[0].volume, &id, 1, &for_b).unwrap(),
+        carry_to_state_through(
+            &o.model,
+            &pair[0].volume,
+            &id,
+            1,
+            &for_b,
+            Some(&fit.transform),
+        )
+        .unwrap(),
+    );
+    let g = i0.grid();
+    let [nx, ny, _] = g.dims;
+    let mut far = 0.0f64;
+    for (idx, (x, y)) in i0.data.iter().zip(&i1.data).enumerate() {
+        if x != y {
+            let (i, j, k) = (idx % nx, (idx / nx) % ny, idx / (nx * ny));
+            far = far.max((g.voxel_to_patient(i as f64, j as f64, k as f64) - truth).length());
+        }
+    }
+    eprintln!("the image changed up to {far:.1} mm from the organ's centre");
+    assert!(far < 70.0, "the image changed {far:.1} mm from the organ");
+}
+
+// ---------------------------------------------------------------------------
+// Accuracy of the fit (plan v2, phase 2 and 14.4.1): cut faces, the velocity
+// residual driven by the organs and the outline, sliding, ribs on hinges.
+// ---------------------------------------------------------------------------
+
+/// A state's scan cut below the patient height `z_cut` (mm, its own
+/// coordinates): the slices under it removed, so the field of view ends
+/// there and every structure is cut with it.
+fn crop_below(study: &mut LoadedStudy, z_cut: f64) {
+    let v = Arc::make_mut(&mut study.volume);
+    let [nx, ny, nz] = v.dims;
+    let k0 = (0..nz)
+        .find(|&k| v.voxel_to_patient(0.0, 0.0, k as f64).z >= z_cut)
+        .expect("the cut is inside the scan");
+    v.data.drain(..k0 * nx * ny);
+    v.origin = v.voxel_to_patient(0.0, 0.0, k0 as f64);
+    v.dims[2] = nz - k0;
+}
+
+/// An abdomen of two states in one frame, for the soft tissue: a body of
+/// fat (a cylinder 90 mm in radius), a spine behind (a bone that does not
+/// move, the anchor) and an organ (an ellipsoid 50 x 40 x 80 mm) beside
+/// it, `shift_mm` lower on the second state - the viscera of a patient who
+/// sits up. Everything else of the two studies is the articulated phantom's.
+fn abdomen_pair(shift_mm: f64, organ: &str) -> [LoadedStudy; 2] {
+    use rust_dicom_station::geometry::Vec3;
+    use rust_dicom_station::segmentation::{mask_to_roi, Segmentation};
+    use rust_dicom_station::volume::Volume;
+    let mut pair = gen_test_data::articulated_pair(&ArticulatedParams::default());
+    let (n, sp) = (80usize, 3.0);
+    let origin = Vec3::new(-118.3, -118.6, -118.4);
+    for (b, s) in pair.iter_mut().enumerate() {
+        let c = Vec3::new(-45.0, -5.0, 30.0 - if b == 1 { shift_mm } else { 0.0 });
+        let mut labels = vec![0u8; n * n * n];
+        for k in 0..n {
+            for j in 0..n {
+                for i in 0..n {
+                    let p = origin + Vec3::new(i as f64 * sp, j as f64 * sp, k as f64 * sp);
+                    let d = p - c;
+                    labels[(k * n + j) * n + i] = if (d.x / 25.0).powi(2)
+                        + (d.y / 20.0).powi(2)
+                        + (d.z / 40.0).powi(2)
+                        <= 1.0
+                    {
+                        3
+                    } else if p.x.abs() <= 15.0 && (p.y - 50.0).abs() <= 15.0 && p.z.abs() <= 105.0
+                    {
+                        2
+                    } else if p.x * p.x + p.y * p.y <= 90.0 * 90.0 && p.z.abs() <= 105.0 {
+                        1
+                    } else {
+                        0
+                    };
+                }
+            }
+        }
+        let volume = Volume {
+            rescale: rust_dicom_station::volume::Rescale::IDENTITY,
+            data: labels
+                .iter()
+                .map(|&m| [-1000i16, -100, 800, 50][m as usize])
+                .collect(),
+            dims: [n; 3],
+            spacing: [sp; 3],
+            origin,
+            row_dir: Vec3::new(1.0, 0.0, 0.0),
+            col_dir: Vec3::new(0.0, 1.0, 0.0),
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            frame_of_reference_uid: s.volume.frame_of_reference_uid.clone(),
+            min_value: -1000,
+            max_value: 800,
+        };
+        let grid = volume.grid();
+        let set = &mut s.structure_sets[0];
+        set.rois = [
+            ("BODY", 1u8, "EXTERNAL"),
+            ("BONE_SPINE", 2, "ORGAN"),
+            (organ, 3, "ORGAN"),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(r, &(name, m, kind))| {
+            let mask: Vec<u8> = labels
+                .iter()
+                .map(|&l| u8::from(l == m || (m == 1 && l != 0)))
+                .collect();
+            let seg = Segmentation::from_mask(name.into(), [200, 100, 50], grid.dims, mask);
+            let mut roi = mask_to_roi(&seg, &grid, r as i32 + 1);
+            roi.roi_type = kind.into();
+            roi
+        })
+        .collect();
+        s.volume = Arc::new(volume);
+    }
+    pair
+}
+
+fn row<'a>(o: &'a PostureOutcome, name: &str) -> &'a posture::measure::StructureRow {
+    o.tables
+        .structures
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("no structure {name}"))
+}
+
+/// How far the model's carried centroid ends from the contoured one, mm.
+fn centroid_miss(o: &PostureOutcome, name: &str) -> f64 {
+    let s = row(o, name);
+    let model = s.model_shift(s.at.len() - 1).expect("the model carries it");
+    let truth = s.contoured_shift().expect("contoured on both");
+    (model - truth).length()
+}
+
+/// Phase 2.1: the lower bone of the hinge cut by the second scan's field of
+/// view (its far end, a fifth of it, beyond the scan's end: still within
+/// the bodies' volume rule). Fitted as it is, the flat face the scan cuts it
+/// with is taken for bone; leaving the cut faces out, it is fitted on the
+/// part both scans see, closer, and reads the hinge's true turn.
+#[test]
+fn a_bone_cut_by_one_field_of_view_reads_its_true_turn() {
+    let params = ArticulatedParams::default();
+    let mut pair = gen_test_data::articulated_pair(&params);
+    // The lower bone runs from the hinge down and forward; cut B's scan
+    // short of its far end.
+    crop_below(&mut pair[1], -48.0);
+    let mut req = request(Mode::Diffeomorphic);
+    let plain = build(&states(&pair), &req, &Progress::default()).expect("the model builds");
+    req.cut_faces = true;
+    let o = build(&states(&pair), &req, &Progress::default()).expect("the model builds");
+    let lower = body(&o, "BONE_LOWER");
+    let without = body(&plain, "BONE_LOWER");
+    let err = |b: &posture::measure::BodyRow| (b.screw.angle_deg - params.angle_deg).abs();
+    eprintln!(
+        "cut faces: {:.2} deg, fit {:.2} mm; without: {:.2} deg, fit {:.2} mm",
+        lower.screw.angle_deg, lower.fit_mean_mm, without.screw.angle_deg, without.fit_mean_mm
+    );
+    assert!(err(lower) < 1.0, "angle {}", lower.screw.angle_deg);
+    assert!(err(lower) <= err(without) + 0.1);
+    assert!(lower.fit_mean_mm < 1.0, "fit {}", lower.fit_mean_mm);
+    assert!(
+        lower.fit_mean_mm < without.fit_mean_mm,
+        "{} against {}",
+        lower.fit_mean_mm,
+        without.fit_mean_mm
+    );
+    let m = &o.tables.model;
+    assert!(m.jacobian_min > 0.0, "Jacobian {}", m.jacobian_min);
+}
+
+/// Phase 2.2 and 14.4.1: an organ that sags 25 mm when the patient sits up,
+/// beside a spine that does not move. The bones carry it nowhere; the
+/// velocity residual, driven by its two contours and the image, carries it
+/// to within 2 mm of where the second scan has it, without folding and
+/// without bending the bone - where the B-spline residual, scaled until it
+/// does not fold, leaves it far off.
+#[test]
+fn an_organ_that_sags_is_carried_by_the_velocity_residual() {
+    use rust_dicom_station::posture::fit::ResidualFit;
+    use rust_dicom_station::posture::residual::VelocityParams;
+    let pair = abdomen_pair(25.0, "ORGAN");
+    let mut req = request(Mode::Diffeomorphic);
+    req.anchor = Anchor::Structure("BONE_SPINE".into());
+    req.residual = Some(rust_dicom_station::workflow::posture::default_residual());
+    let old = build(&states(&pair), &req, &Progress::default()).expect("the model builds");
+    req.residual_fit = ResidualFit::Velocity(VelocityParams::default());
+    let o = build(&states(&pair), &req, &Progress::default()).expect("the model builds");
+    let (miss, miss_old) = (centroid_miss(&o, "ORGAN"), centroid_miss(&old, "ORGAN"));
+    eprintln!(
+        "organ: {miss:.2} mm off with the velocity residual, {miss_old:.2} with the B-spline; \
+         Dice {:?} / {:?}; {:?}",
+        row(&o, "ORGAN").check.map(|c| c.dice),
+        row(&old, "ORGAN").check.map(|c| c.dice),
+        o.model
+            .provenance
+            .iter()
+            .filter(|l| l.contains("residual"))
+            .collect::<Vec<_>>()
+    );
+    assert!(miss < 2.0, "the organ ends {miss:.2} mm off");
+    assert!(
+        miss_old > miss + 10.0,
+        "the B-spline residual: {miss_old:.2} mm"
+    );
+    let m = &o.tables.model;
+    assert!(m.jacobian_min > 0.0, "Jacobian {}", m.jacobian_min);
+    assert_eq!(m.folded_fraction, 0.0);
+    assert!(m.inverse_mm[1][1] < 0.5, "inverse {:?}", m.inverse_mm);
+    assert!(body(&o, "BONE_SPINE").stretch_p95 < 0.05);
+    assert!(
+        m.provenance
+            .iter()
+            .any(|l| l.contains("velocity") && l.contains("within the part both scans cover")),
+        "{:?}",
+        m.provenance
+    );
+    assert!(
+        !m.provenance.iter().any(|l| l.contains("scaled by")),
+        "{:?}",
+        m.provenance
+    );
+    // Asked to follow only, the organ does not drive: the image alone moves
+    // it, and less far.
+    req.follow_only = vec!["ORGAN".into()];
+    let f = build(&states(&pair), &req, &Progress::default()).expect("the model builds");
+    let followed = centroid_miss(&f, "ORGAN");
+    eprintln!("organ following only: {followed:.2} mm off");
+    assert!(followed > miss + 1.0, "{followed:.2}");
+}
+
+/// Phase 2.4: the second scan's outline flattened on one side (the back on
+/// a seat). With the image left out, the outline term alone lays the first
+/// outline onto it.
+#[test]
+fn the_outline_term_flattens_the_body_onto_the_seat() {
+    use rust_dicom_station::posture::fit::ResidualFit;
+    use rust_dicom_station::posture::residual::VelocityParams;
+    use rust_dicom_station::segmentation::{mask_to_roi, rasterize_roi, Segmentation};
+    let params = ArticulatedParams {
+        angle_deg: 0.0,
+        placement_deg: [0.0; 3],
+        placement_mm: [0.0; 3],
+        ..ArticulatedParams::default()
+    };
+    let mut pair = gen_test_data::articulated_pair(&params);
+    // B: everything beyond y = 30 mm (posterior) is air, the outline with it.
+    {
+        let s = &mut pair[1];
+        let v = Arc::make_mut(&mut s.volume);
+        let grid = v.grid();
+        let set = &mut s.structure_sets[0];
+        let roi = set.rois.iter_mut().find(|r| r.name == "BODY").unwrap();
+        let mut mask = rasterize_roi(&grid, roi).unwrap();
+        let [nx, ny, nz] = grid.dims;
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    if grid.voxel_to_patient(i as f64, j as f64, k as f64).y > 30.0 {
+                        let n = (k * ny + j) * nx + i;
+                        mask[n] = 0;
+                        v.data[n] = -1000;
+                    }
+                }
+            }
+        }
+        let seg = Segmentation::from_mask("BODY".into(), roi.color, grid.dims, mask);
+        let mut new = mask_to_roi(&seg, &grid, roi.number);
+        new.roi_type = roi.roi_type.clone();
+        *roi = new;
+    }
+    let mut req = request(Mode::Diffeomorphic);
+    req.residual = Some(rust_dicom_station::workflow::posture::default_residual());
+    let organs_only = VelocityParams {
+        image_weight: 0.0,
+        ..VelocityParams::default()
+    };
+    req.residual_fit = ResidualFit::Velocity(organs_only.clone());
+    let off = build(&states(&pair), &req, &Progress::default()).expect("the model builds");
+    req.residual_fit = ResidualFit::Velocity(VelocityParams {
+        outline_weight: 1.0,
+        ..organs_only
+    });
+    let on = build(&states(&pair), &req, &Progress::default()).expect("the model builds");
+    let dice = |o: &PostureOutcome| row(o, "BODY").check.map(|c| c.dice).unwrap();
+    eprintln!(
+        "BODY check Dice {:.3} with the outline, {:.3} without",
+        dice(&on),
+        dice(&off)
+    );
+    // The flattened side is a sliver of the body: 0.967 -> 0.977 here.
+    assert!(dice(&on) > dice(&off) + 0.005);
+    let m = &on.tables.model;
+    assert!(m.jacobian_min > 0.0, "Jacobian {}", m.jacobian_min);
+}
+
+/// Phase 2.3: sliding keeps the velocity residual a deformation that does
+/// not fold and still carries the organ that sags (here in the viscera, by
+/// name), while the body wall about it keeps its place.
+#[test]
+fn sliding_viscera_still_carry_the_organ() {
+    use rust_dicom_station::posture::fit::ResidualFit;
+    use rust_dicom_station::posture::residual::VelocityParams;
+    let pair = abdomen_pair(25.0, "kidney_left");
+    let mut req = request(Mode::Diffeomorphic);
+    req.anchor = Anchor::Structure("BONE_SPINE".into());
+    req.residual = Some(rust_dicom_station::workflow::posture::default_residual());
+    req.residual_fit = ResidualFit::Velocity(VelocityParams {
+        sliding: true,
+        ..VelocityParams::default()
+    });
+    let o = build(&states(&pair), &req, &Progress::default()).expect("the model builds");
+    let miss = centroid_miss(&o, "kidney_left");
+    let body = row(&o, "BODY").check.map(|c| c.dice).unwrap();
+    eprintln!("sliding: the organ ends {miss:.2} mm off, BODY Dice {body:.3}");
+    // Two fields mixed across a node carry the organ a little less far
+    // than one (1.9 mm off), but carry it.
+    assert!(miss < 4.5, "{miss}");
+    assert!(body > 0.97, "{body}");
+    let m = &o.tables.model;
+    assert!(m.jacobian_min > 0.0, "Jacobian {}", m.jacobian_min);
+    assert!(
+        m.provenance.iter().any(|l| l.contains("sliding")),
+        "{:?}",
+        m.provenance
+    );
+}
+
+/// Phase 2.5: a rib cut by the second scan (its volumes too far apart to be
+/// fitted as a body of its own) hangs on its vertebra: with hinges it is a
+/// body with its vertebra's motion plus the small turn it made; without, it
+/// is left out.
+#[test]
+fn a_cut_rib_hangs_on_its_vertebra() {
+    let params = ArticulatedParams {
+        angle_deg: 8.0,
+        ..ArticulatedParams::default()
+    };
+    let mut pair = gen_test_data::articulated_pair(&params);
+    for s in pair.iter_mut() {
+        for r in s.structure_sets[0].rois.iter_mut() {
+            match r.name.as_str() {
+                "BONE_UPPER" => r.name = "vertebrae_T5".into(),
+                "BONE_LOWER" => r.name = "rib_left_5".into(),
+                _ => {}
+            }
+        }
+    }
+    crop_below(&mut pair[1], -45.0);
+    let mut req = request(Mode::Diffeomorphic);
+    req.anchor = Anchor::Structure("vertebrae_T5".into());
+    let plain = build(&states(&pair), &req, &Progress::default()).expect("the model builds");
+    assert!(
+        !plain.tables.bodies.iter().any(|b| b.name == "rib_left_5"),
+        "without hinges the cut rib is left out"
+    );
+    req.rib_hinges = true;
+    let o = build(&states(&pair), &req, &Progress::default()).expect("the model builds");
+    let rib = body(&o, "rib_left_5");
+    eprintln!("rib on its vertebra: {:.2} deg", rib.screw.angle_deg);
+    assert!(
+        (rib.screw.angle_deg - params.angle_deg).abs() < 1.5,
+        "angle {}",
+        rib.screw.angle_deg
+    );
+    assert!(
+        o.model
+            .provenance
+            .iter()
+            .any(|l| l.contains("hinged on vertebrae_T5")),
+        "{:?}",
+        o.model.provenance
+    );
+}
+
+/// The study with its patient coordinates turned by `g`: its image's grid
+/// and its contours, as a scanner that saw the phantom tilted would have
+/// them.
+fn turned(study: &LoadedStudy, g: &posture::se3::Rigid) -> LoadedStudy {
+    use rust_dicom_station::posture::se3;
+    let mut s = study.clone();
+    let mut v = (*s.volume).clone();
+    let rot = |d| se3::mat_vec(&g.r, d);
+    v.origin = g.map(v.origin);
+    v.row_dir = rot(v.row_dir);
+    v.col_dir = rot(v.col_dir);
+    v.normal = rot(v.normal);
+    s.volume = Arc::new(v);
+    for ss in &mut s.structure_sets {
+        for r in &mut ss.rois {
+            for c in &mut r.contours {
+                for p in &mut c.points {
+                    *p = g.map(*p);
+                }
+            }
+        }
+    }
+    s
+}
+
+/// The articulated phantom lying tilted 25 degrees about AP in both
+/// scanners: its 40-degree hinge about the bones' own left-right axis is
+/// split by the patient's axes between RL and SI, and read in the upper
+/// bone's own frame it is about x alone; and that reading is the same
+/// whichever structure (or the image) holds the model still.
+#[test]
+fn a_joint_is_read_in_its_bones_frame_whatever_the_anchor() {
+    use rust_dicom_station::geometry::Vec3;
+    use rust_dicom_station::posture::se3::{self, Rigid, Twist};
+    let params = ArticulatedParams::default();
+    let tilt = Rigid {
+        r: se3::exp(&Twist {
+            w: Vec3::new(0.0, 25f64.to_radians(), 0.0),
+            v: Vec3::ZERO,
+        })
+        .r,
+        t: Vec3::ZERO,
+    };
+    let pair: Vec<LoadedStudy> = gen_test_data::articulated_pair(&params)
+        .iter()
+        .map(|s| turned(s, &tilt))
+        .collect();
+    let mut readings = Vec::new();
+    for anchor in ["BONE_UPPER", "BONE_LOWER", "image"] {
+        let mut req = request(Mode::Diffeomorphic);
+        req.anchor = Anchor::parse(anchor);
+        req.joints = vec![("hinge".into(), "BONE_UPPER".into(), "BONE_LOWER".into())];
+        let o = build(&states(&pair), &req, &Progress::default()).expect("the model builds");
+        let j = o
+            .tables
+            .joints
+            .iter()
+            .find(|j| j.name == "hinge")
+            .expect("the hinge is a joint");
+        let patient = *j.at.last().unwrap();
+        let own = *j.at_anatomical.last().expect("the upper bone has a frame");
+        assert!(
+            patient[2].abs() > 8.0,
+            "{anchor}: in patient axes the hinge leaks into SI: {patient:?}"
+        );
+        assert!(
+            (own[0].abs() - params.angle_deg).abs() < 2.5
+                && own[1].abs() < 2.5
+                && own[2].abs() < 2.5,
+            "{anchor}: in the bone's frame {own:?}"
+        );
+        assert_eq!(j.frame, "principal axes");
+        let a = o.tables.anatomy.as_ref().expect("the bones have frames");
+        assert!(a.frames.iter().any(|f| f.name == "BONE_UPPER"));
+        // No pelvis, spine or femur here: no parameter.
+        assert!(a.rows.is_empty(), "{:?}", a.rows);
+        assert!(o.tables.csv().contains("own x"));
+        readings.push(own);
+    }
+    for r in &readings[1..] {
+        for k in 0..3 {
+            assert!(
+                (r[k] - readings[0][k]).abs() < 1.5,
+                "the anchor moved the reading: {readings:?}"
+            );
+        }
+    }
+}
+
+/// The same phantom with its images in relative stopping power (a proton
+/// CT: Rescale Type RSP, stored in thousandths): the WEPL integrates the
+/// values as they are and reads what the HU image reads through its table.
+#[test]
+fn the_wepl_of_an_rsp_image_is_its_values_integrated() {
+    use rust_dicom_station::sct::eval::Hlut;
+    use rust_dicom_station::volume::Rescale;
+    let params = ArticulatedParams::default();
+    let pair = gen_test_data::articulated_pair(&params);
+    let h = Hlut::default();
+    let rsp: Vec<LoadedStudy> = pair
+        .iter()
+        .map(|s| {
+            let mut s = s.clone();
+            let mut v = (*s.volume).clone();
+            for x in &mut v.data {
+                *x = (h.rsp(*x as f64) * 1000.0).round() as i16;
+            }
+            v.rescale = Rescale {
+                slope: 0.001,
+                intercept: 0.0,
+            };
+            v.min_value = *v.data.iter().min().unwrap();
+            v.max_value = *v.data.iter().max().unwrap();
+            s.volume = Arc::new(v);
+            for se in &mut s.series {
+                se.modality = "CT".into();
+                se.rescale_type = "RSP".into();
+            }
+            s
+        })
+        .collect();
+    assert!(rust_dicom_station::workflow::posture::is_rsp(&rsp[0]));
+    assert!(!rust_dicom_station::workflow::posture::is_rsp(&pair[0]));
+    let mut req = request(Mode::Diffeomorphic);
+    req.wepl = Some(WeplBeam {
+        gantry_deg: 0.0,
+        couch_deg: 0.0,
+        hlut: None,
+    });
+    let organ_wepl = |studies: &[LoadedStudy]| {
+        let o = build(&states(studies), &req, &Progress::default()).unwrap();
+        o.tables
+            .structures
+            .iter()
+            .find(|s| s.name == "ORGAN")
+            .unwrap()
+            .wepl_mm
+            .clone()
+    };
+    let (hu, rs) = (organ_wepl(&pair), organ_wepl(&rsp));
+    assert_eq!(hu.len(), rs.len());
+    for (a, b) in [(hu[0], rs[0]), (*hu.last().unwrap(), *rs.last().unwrap())] {
+        assert!(a > 20.0, "{a}");
+        assert!(
+            (a - b).abs() < 0.6,
+            "HU through the table {a:.2} mm, RSP as it is {b:.2} mm"
+        );
+    }
+}
+
+/// A cohort of three phantoms whose hinge turned as much as the posture
+/// typed for them (30, 40 and 50 degrees): scaled by that parameter to 60,
+/// a new scan's lower bone turns 60 where the median turns 40; laid in the
+/// second scanner, the predicted state stands turned as the cohort's
+/// second scans placed the upper bone (6 degrees about SI), its image on a
+/// grid and frame of its own, still checked against the real scan and
+/// exported in that frame.
+#[test]
+fn a_template_scales_by_a_posture_parameter_and_stands_in_the_second_scanner() {
+    use rust_dicom_station::posture::template::Template;
+    use rust_dicom_station::workflow::posture::{
+        check_prediction, export_frame, predict_with, PredictOptions,
+    };
+    let mut samples = Vec::new();
+    for (i, angle) in [30.0, 40.0, 50.0].into_iter().enumerate() {
+        let pair = gen_test_data::articulated_pair(&ArticulatedParams {
+            angle_deg: angle,
+            ..ArticulatedParams::default()
+        });
+        let mut st = states(&pair);
+        st[0].posture = Some(0.0);
+        st[1].posture = Some(angle);
+        let req = PostureRequest {
+            sample: true,
+            ..request(Mode::Diffeomorphic)
+        };
+        let o = build(&st, &req, &Progress::default()).expect("the model builds");
+        let mut s = o.sample.expect("a sample");
+        s.label = format!("p{i}");
+        assert_eq!(s.params.get("posture"), Some(&angle), "{:?}", s.params);
+        // The phantom's bones have principal axes only, which a sample
+        // does not keep as frames.
+        assert!(s.bodies.iter().all(|b| b.frame.is_none()));
+        samples.push(s);
+    }
+    let t = Template::new(samples);
+    let pair = gen_test_data::articulated_pair(&ArticulatedParams::default());
+    let st = states(&pair);
+    let hinge = |o: &PostureOutcome| {
+        let (up, low) = (
+            o.model.body_pose("BONE_UPPER", 1.0).unwrap(),
+            o.model.body_pose("BONE_LOWER", 1.0).unwrap(),
+        );
+        low.then(&up.inverse()).angle_deg()
+    };
+    let req = request(Mode::Diffeomorphic);
+    let scaled = predict_with(
+        &st[0],
+        &t,
+        &req,
+        &PredictOptions {
+            scale: Some(("posture".into(), 60.0)),
+            ..PredictOptions::default()
+        },
+        &Progress::default(),
+    )
+    .expect("the scaled prediction builds");
+    assert!(
+        (hinge(&scaled) - 60.0).abs() < 3.0,
+        "scaled {}",
+        hinge(&scaled)
+    );
+    assert!(scaled.model.provenance.iter().any(|l| l.contains("scaled")));
+
+    let laid = predict_with(
+        &st[0],
+        &t,
+        &req,
+        &PredictOptions {
+            scanner_frame: true,
+            ..PredictOptions::default()
+        },
+        &Progress::default(),
+    )
+    .expect("the prediction builds");
+    assert!((hinge(&laid) - 40.0).abs() < 3.0, "{}", hinge(&laid));
+    let into = laid.model.to_state[1];
+    // The cohort's second scanners placed the upper bone turned 6 degrees
+    // about SI (the placement); the lower one besides turned the hinge.
+    let root = match &laid.model.anchor {
+        Anchor::Structure(n) => n.clone(),
+        a => panic!("{a:?}"),
+    };
+    let want = if root == "BONE_UPPER" {
+        ArticulatedParams::default().placement_deg[2]
+    } else {
+        into.angle_deg()
+    };
+    assert!(
+        into.angle_deg() > 3.0 && (into.angle_deg() - want).abs() < 1.5,
+        "the second scanner: {} deg about {root}",
+        into.angle_deg()
+    );
+    let own = &laid.images[1];
+    assert_ne!(
+        own.frame_of_reference_uid,
+        pair[0].volume.frame_of_reference_uid
+    );
+    // Checked against the real second scan as before.
+    let c = check_prediction(&laid, &st[0], &st[1], &req, &Progress::default()).unwrap();
+    let i = c
+        .tables
+        .structures
+        .iter()
+        .position(|r| r.name == "BONE_LOWER")
+        .unwrap();
+    assert!(c.tables.structures[i].check.unwrap().dice > 0.8);
+    // Written at its end in its own frame.
+    let dir = common::target_dir("posture-scanner-frame");
+    let e = export_frame(
+        &laid.model,
+        &laid.images,
+        &pair[0],
+        None,
+        1.0,
+        apply::Show::StartForward,
+        &dir,
+        &Progress::default(),
+    )
+    .expect("the export writes");
+    let back = loader::load_directory(&dir.join("image"), &Progress::default())
+        .expect("the export reads back");
+    assert_eq!(
+        back.volume.frame_of_reference_uid,
+        own.frame_of_reference_uid
+    );
+    assert!(!e.structure_files.is_empty());
+}

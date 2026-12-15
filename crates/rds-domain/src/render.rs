@@ -485,11 +485,35 @@ pub fn roi_on_plane(vol: &Volume, roi: &Roi, plane: ViewPlane, slice: usize) -> 
 /// [`PreparedRoi::on_plane`] gives exactly what [`roi_on_plane`] gave: the
 /// same expressions, in the same order; it only skips the contours that
 /// provably draw nothing on the requested slice.
+///
+/// **Contours off the slices.** A structure set drawn on its own image has
+/// every contour on a slice. One carried through a deformation (the
+/// posture model pushes every point of the first state's contours to where
+/// it is at a time) does not: where the anatomy turns, a contour tilts out
+/// of its plane and spans many slices, and the stack of contours spreads
+/// apart or closes up. Drawn as if on a slice - every crossing at the
+/// contour's mean slice, a cap wherever the next slice holds no contour -
+/// such a structure became horizontal lines across the sagittal and coronal
+/// views, one at every gap in the stack. A ROI with any contour that leaves
+/// its slice ([`ON_SLICE`]) is drawn **linked** instead: each crossing of
+/// the cutting plane sits at its own height, and is joined to the nearest
+/// crossing of the same side of another contour above and below it; a cap
+/// (the chord between a pair of crossings, at their own heights) is drawn
+/// only where neither crossing of the pair has a neighbour on that side,
+/// where the structure ends. In the axial view, a contour that leaves its
+/// slice draws the parts of it within half a slice of the one shown.
 pub struct PreparedRoi {
     contours: Vec<PreparedContour>,
     /// Slice indices (rounded k of each contour's first point) - the end caps.
     k_occupied: Vec<i64>,
+    /// Some contour leaves its slice: drawn linked (see above).
+    linked: bool,
 }
+
+/// How far a contour may stray from a slice, in slices, and still be drawn
+/// as lying on it: its points' spread in k, and its mean's distance from
+/// the nearest slice.
+pub const ON_SLICE: f64 = 0.25;
 
 struct PreparedContour {
     /// The points in voxel coordinates.
@@ -501,6 +525,21 @@ struct PreparedContour {
     /// Extent of the points along i and j, for the sagittal / coronal cut.
     lo: [f64; 2],
     hi: [f64; 2],
+    /// Extent of the points along k.
+    k_lo: f64,
+    k_hi: f64,
+}
+
+/// A crossing of a linked ROI's contour with a sagittal or coronal plane,
+/// in display pixels.
+#[derive(Clone, Copy)]
+struct Crossing {
+    x: f32,
+    y: f32,
+    /// The contour it is on, and whether it enters (even) or leaves (odd)
+    /// along its line.
+    contour: usize,
+    odd: bool,
 }
 
 impl PreparedRoi {
@@ -517,11 +556,14 @@ impl PreparedRoi {
             let vox: Vec<[f64; 3]> = c.points.iter().map(|&p| vol.patient_to_voxel(p)).collect();
             let mean_k = vox.iter().map(|v| v[2]).sum::<f64>() / vox.len() as f64;
             let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+            let (mut k_lo, mut k_hi) = (f64::INFINITY, f64::NEG_INFINITY);
             for v in &vox {
                 for a in 0..2 {
                     lo[a] = lo[a].min(v[a]);
                     hi[a] = hi[a].max(v[a]);
                 }
+                k_lo = k_lo.min(v[2]);
+                k_hi = k_hi.max(v[2]);
             }
             contours.push(PreparedContour {
                 point: c.geometric_type == "POINT" || vox.len() == 1,
@@ -529,14 +571,27 @@ impl PreparedRoi {
                 mean_k,
                 lo,
                 hi,
+                k_lo,
+                k_hi,
             });
         }
         k_occupied.sort_unstable();
         k_occupied.dedup();
+        let linked = contours.iter().any(|c| {
+            !c.point
+                && (c.k_hi - c.k_lo > ON_SLICE || (c.mean_k - c.mean_k.round()).abs() > ON_SLICE)
+        });
         PreparedRoi {
             contours,
             k_occupied,
+            linked,
         }
+    }
+
+    /// Whether some contour leaves its slice, so the ROI is drawn linked
+    /// (see the type's doc).
+    pub fn is_linked(&self) -> bool {
+        self.linked
     }
 
     /// Memory the prepared points hold, for a cache to count.
@@ -594,6 +649,9 @@ impl PreparedRoi {
 
     /// The ROI on one slice of one plane (see [`roi_on_plane`]).
     pub fn on_plane(&self, vol: &Volume, plane: ViewPlane, slice: usize) -> RoiPlaneGraphics {
+        if self.linked {
+            return self.linked_on_plane(vol, plane, slice);
+        }
         let mut g = RoiPlaneGraphics::default();
         let nz = vol.dims[2] as f64;
         // One buffer for the crossings of every contour on this slice.
@@ -666,6 +724,199 @@ impl PreparedRoi {
                         }
                     }
                 }
+            }
+        }
+        g
+    }
+
+    /// [`Self::on_plane`] for a ROI with contours off their slices, drawn
+    /// linked (see the type's doc).
+    fn linked_on_plane(&self, vol: &Volume, plane: ViewPlane, slice: usize) -> RoiPlaneGraphics {
+        let mut g = RoiPlaneGraphics::default();
+        let nz = vol.dims[2] as f64;
+        let s = slice as f64;
+        for c in self.contours.iter().filter(|c| c.point) {
+            let pp = vol.voxel_to_plane_pixel(plane, c.vox[0]);
+            if (pp[2] - s).abs() < 0.75 {
+                g.points.push([pp[0] as f32, pp[1] as f32]);
+            }
+        }
+        let (cut, run) = match plane {
+            ViewPlane::Axial => {
+                for c in self.contours.iter().filter(|c| !c.point) {
+                    if c.k_hi - c.k_lo <= ON_SLICE {
+                        if (c.mean_k - s).abs() <= 0.5 {
+                            g.polylines
+                                .push(c.vox.iter().map(|v| [v[0] as f32, v[1] as f32]).collect());
+                        }
+                        continue;
+                    }
+                    if c.k_lo > s + 0.5 || c.k_hi < s - 0.5 {
+                        continue;
+                    }
+                    // The parts of the contour within half a slice of this
+                    // one: each edge clipped to the slab.
+                    let n = c.vox.len();
+                    for e in 0..n {
+                        let (a, b) = (c.vox[e], c.vox[(e + 1) % n]);
+                        let dk = b[2] - a[2];
+                        let (mut t0, mut t1) = (0.0f64, 1.0f64);
+                        if dk.abs() < 1e-12 {
+                            if (a[2] - s).abs() > 0.5 {
+                                continue;
+                            }
+                        } else {
+                            let (ta, tb) = ((s - 0.5 - a[2]) / dk, (s + 0.5 - a[2]) / dk);
+                            t0 = t0.max(ta.min(tb));
+                            t1 = t1.min(ta.max(tb));
+                            if t0 >= t1 {
+                                continue;
+                            }
+                        }
+                        let at = |t: f64| {
+                            [
+                                (a[0] + t * (b[0] - a[0])) as f32,
+                                (a[1] + t * (b[1] - a[1])) as f32,
+                            ]
+                        };
+                        g.segments.push((at(t0), at(t1)));
+                    }
+                }
+                return g;
+            }
+            ViewPlane::Sagittal => (0usize, 1usize),
+            ViewPlane::Coronal => (1usize, 0usize),
+        };
+        // Every crossing at its own height, paired along the line the plane
+        // cuts from its contour.
+        let mut xs: Vec<Crossing> = Vec::new();
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        let mut hits: Vec<(f64, f64)> = Vec::new();
+        for (ci, c) in self.contours.iter().enumerate() {
+            if c.point || !(c.lo[cut] <= s && c.hi[cut] > s) {
+                continue;
+            }
+            hits.clear();
+            let n = c.vox.len();
+            for e in 0..n {
+                let (a, b) = (c.vox[e], c.vox[(e + 1) % n]);
+                let (da, db) = (a[cut] - s, b[cut] - s);
+                if (da <= 0.0 && db > 0.0) || (db <= 0.0 && da > 0.0) {
+                    let t = da / (da - db);
+                    hits.push((a[run] + t * (b[run] - a[run]), a[2] + t * (b[2] - a[2])));
+                }
+            }
+            if hits.len() < 2 {
+                continue;
+            }
+            // Along the run, or along k where the line is the steeper.
+            let span = |f: fn(&(f64, f64)) -> f64| {
+                let (lo, hi) = hits
+                    .iter()
+                    .map(f)
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| {
+                        (l.min(v), h.max(v))
+                    });
+                hi - lo
+            };
+            if span(|h| h.0) >= span(|h| h.1) {
+                hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+            } else {
+                hits.sort_by(|a, b| a.1.total_cmp(&b.1));
+            }
+            for pair in hits.as_chunks::<2>().0 {
+                let first = xs.len();
+                for (m, h) in pair.iter().enumerate() {
+                    xs.push(Crossing {
+                        x: h.0 as f32,
+                        y: ((nz - 1.0) - h.1) as f32,
+                        contour: ci,
+                        odd: m == 1,
+                    });
+                }
+                pairs.push((first, first + 1));
+            }
+        }
+        if xs.is_empty() {
+            return g;
+        }
+        // The nearest crossing of the same side of another contour above
+        // (`below` false) or below each one, and how far it is; searched
+        // outwards in height from the crossing, until no nearer one can be.
+        let mut order: Vec<usize> = (0..xs.len()).collect();
+        order.sort_by(|&a, &b| xs[a].y.total_cmp(&xs[b].y));
+        let mut rank = vec![0usize; xs.len()];
+        for (r, &i) in order.iter().enumerate() {
+            rank[i] = r;
+        }
+        let nearest = |i: usize, below: bool| -> Option<(usize, f32)> {
+            let p = xs[i];
+            let mut best: Option<(usize, f32)> = None;
+            let mut look = |j: usize| -> bool {
+                let q = xs[j];
+                let dy = q.y - p.y;
+                if best.is_some_and(|(_, d)| dy.abs() >= d) {
+                    return false;
+                }
+                if q.contour != p.contour && q.odd == p.odd && (dy > 0.0) == below && dy != 0.0 {
+                    let d = (q.x - p.x).hypot(dy);
+                    if best.is_none_or(|(_, b)| d < b) {
+                        best = Some((j, d));
+                    }
+                }
+                true
+            };
+            if below {
+                for &j in &order[rank[i] + 1..] {
+                    if !look(j) {
+                        break;
+                    }
+                }
+            } else {
+                for &j in order[..rank[i]].iter().rev() {
+                    if !look(j) {
+                        break;
+                    }
+                }
+            }
+            best
+        };
+        let down: Vec<Option<(usize, f32)>> = (0..xs.len()).map(|i| nearest(i, true)).collect();
+        let up: Vec<Option<(usize, f32)>> = (0..xs.len()).map(|i| nearest(i, false)).collect();
+        // A gap up to four times the stack's usual one is followed (where
+        // the outline runs nearly level, the next contour's crossing is
+        // further along it); past that the structure ends there.
+        let mut gaps: Vec<f32> = down.iter().chain(&up).flatten().map(|x| x.1).collect();
+        let reach = if gaps.is_empty() {
+            0.0
+        } else {
+            let m = gaps.len() / 2;
+            gaps.select_nth_unstable_by(m, f32::total_cmp);
+            (4.0 * gaps[m]).max(2.0)
+        };
+        let within = |v: &[Option<(usize, f32)>]| -> Vec<Option<usize>> {
+            v.iter()
+                .map(|o| o.filter(|x| x.1 <= reach).map(|x| x.0))
+                .collect()
+        };
+        let (down, up) = (within(&down), within(&up));
+        let at = |i: usize| [xs[i].x, xs[i].y];
+        for i in 0..xs.len() {
+            if let Some(j) = down[i] {
+                g.segments.push((at(i), at(j)));
+            }
+            if let Some(j) = up[i] {
+                if down[j] != Some(i) {
+                    g.segments.push((at(i), at(j)));
+                }
+            }
+        }
+        // The ends: the chord of a pair neither of whose crossings goes on.
+        for &(a, b) in &pairs {
+            let top = up[a].is_none() && up[b].is_none();
+            let bottom = down[a].is_none() && down[b].is_none();
+            if top || bottom {
+                g.segments.push((at(a), at(b)));
             }
         }
         g
@@ -905,6 +1156,104 @@ mod tests {
                 assert_eq!(a.points, b.points, "{plane:?} {slice}");
             }
         }
+    }
+
+    /// A stack of discs carried as a posture model carries contours: turned
+    /// 40 degrees about the row axis (each disc out of its slice), or spread
+    /// to 1.3 slices apart (each on no slice). Neither is drawn as lines
+    /// across the sagittal and coronal views at the gaps: the only long
+    /// strokes are the two ends, each at its own tilt, and the outline is
+    /// joined from one disc to the next.
+    #[test]
+    fn contours_off_their_slices_are_drawn_linked_not_as_lines_across() {
+        let dims = [40, 40, 70];
+        let vol = Volume {
+            rescale: crate::volume::Rescale::IDENTITY,
+            data: vec![0; dims[0] * dims[1] * dims[2]],
+            dims,
+            spacing: [1.0, 1.0, 1.0],
+            origin: Vec3::ZERO,
+            row_dir: Vec3::new(1.0, 0.0, 0.0),
+            col_dir: Vec3::new(0.0, 1.0, 0.0),
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            frame_of_reference_uid: String::new(),
+            min_value: 0,
+            max_value: 0,
+        };
+        let (r, n) = (10.0, 48usize);
+        let stack = |place: &dyn Fn(f64, f64, f64) -> [f64; 3], ks: &[f64]| Roi {
+            number: 1,
+            name: "stack".into(),
+            color: [1, 2, 3],
+            roi_type: "ORGAN".into(),
+            description: String::new(),
+            contours: ks
+                .iter()
+                .map(|&k| Contour {
+                    points: (0..n)
+                        .map(|t| {
+                            let a = t as f64 / n as f64 * std::f64::consts::TAU;
+                            let [i, j, k] = place(19.6 + r * a.cos(), 19.6 + r * a.sin(), k);
+                            vol.voxel_to_patient(i, j, k)
+                        })
+                        .collect(),
+                    geometric_type: "CLOSED_PLANAR".into(),
+                })
+                .collect(),
+        };
+        let long = |g: &RoiPlaneGraphics, min: f32| -> Vec<Segment> {
+            g.segments
+                .iter()
+                .copied()
+                .filter(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1]) > min)
+                .collect()
+        };
+        // Turned 40 degrees about i through the stack's middle.
+        let th = 40f64.to_radians();
+        let turn = |i: f64, j: f64, k: f64| {
+            let (dj, dk) = (j - 19.6, k - 35.0);
+            [
+                i,
+                19.6 + dj * th.cos() - dk * th.sin(),
+                35.0 + dj * th.sin() + dk * th.cos(),
+            ]
+        };
+        let ks: Vec<f64> = (15..=55).map(|k| k as f64).collect();
+        let turned = PreparedRoi::new(&vol, &stack(&turn, &ks));
+        assert!(turned.is_linked());
+        let g = turned.on_plane(&vol, ViewPlane::Sagittal, 20);
+        let ends = long(&g, 15.0);
+        assert_eq!(ends.len(), 2, "two ends, no lines across: {ends:?}");
+        for (a, b) in &ends {
+            let slope = ((b[1] - a[1]) / (b[0] - a[0])).abs();
+            assert!((slope - th.tan() as f32).abs() < 0.1, "an end at {slope}");
+        }
+        // Joined: every crossing has a stroke to another within two pixels.
+        assert!(long(&g, 2.0).len() <= 2, "{:?}", long(&g, 2.0));
+        assert!(g.segments.len() > 2 * ks.len() - 4);
+        // The coronal cut meets the turned stack obliquely: an oval, closed
+        // at its tips by the short chords of the last discs it crosses.
+        let c = turned.on_plane(&vol, ViewPlane::Coronal, 20);
+        assert!(long(&c, 9.0).is_empty(), "{:?}", long(&c, 9.0));
+        assert!(!c.segments.is_empty());
+        // The axial view draws the parts of each disc within half a slice.
+        let a = turned.on_plane(&vol, ViewPlane::Axial, 35);
+        assert!(a.polylines.is_empty() && !a.segments.is_empty());
+        for (p, q) in &a.segments {
+            for v in [p, q] {
+                assert!((v[0] - 19.6).abs() <= r as f32 + 0.01, "{v:?}");
+            }
+        }
+
+        // Spread 1.3 slices apart, each still flat: level ends, nothing in
+        // between.
+        let ks: Vec<f64> = (0..30).map(|m| 15.0 + 1.3 * m as f64).collect();
+        let spread = PreparedRoi::new(&vol, &stack(&|i, j, k| [i, j, k], &ks));
+        assert!(spread.is_linked());
+        let g = spread.on_plane(&vol, ViewPlane::Sagittal, 20);
+        let level: Vec<Segment> = long(&g, 15.0);
+        assert_eq!(level.len(), 2, "{level:?}");
+        assert!(level.iter().all(|(a, b)| (a[1] - b[1]).abs() < 1e-3));
     }
 
     fn style(map: DoseColormap, steps: u32, stepped: bool) -> WashStyle<'static> {

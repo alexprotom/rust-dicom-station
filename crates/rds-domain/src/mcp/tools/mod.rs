@@ -15,11 +15,13 @@ pub mod fourd;
 pub mod output;
 pub mod planar;
 pub mod posture;
+pub mod posture_handle;
 pub mod register;
 pub mod segment;
 pub mod session;
 pub mod setup;
 pub mod synthesis;
+pub mod view;
 pub mod workflows;
 
 use anyhow::{bail, Context, Result};
@@ -86,6 +88,17 @@ registry! {
          set, kind and colour. Structures are referred to by name in every other tool."),
     "close_dataset" => (session::DatasetArgs, session::close_dataset, false,
         "Close a dataset and drop the registrations that involve it."),
+    "render_view" => (view::RenderArgs, view::render_view, true,
+        "A picture: one plane (axial, sagittal or coronal) of an open dataset's image series, or \
+         of a posture model at time t (posture: its handle; show forward, backward, crossfade, \
+         difference, jacobian, or carried), as a PNG image with no text burned in - the slice, \
+         window, pixel size and the patient directions it runs towards (right, down) come back \
+         as numbers beside it. slice, through (a patient point) or centre_on (a structure) \
+         chooses the plane; window in the image's values; contours outlines structures by \
+         name or pattern (['*'] for all) in their colours, on a model where the path has \
+         them. Image volumes of open datasets only (never a planar image, secondary capture \
+         or scanner page), so the identity gate of open_dataset has passed them; save also \
+         writes the PNG into the output folder."),
     "describe_session" => (NoArgs, session::describe_session, false,
         "What is open: datasets, registrations, group registrations, motion runs; the PHI policy; \
          the output folder; memory in use."),
@@ -250,8 +263,40 @@ registry! {
          SI; the model's checks (inverse consistency, Jacobian, folding). mode linear walks \
          straight lines instead (it shrinks a turning bone). write puts the tables (CSV), \
          the model file and the path as a DICOM deformable registration in the output folder; \
-         sample (a pair) adds the pair's sample for a posture template. \
+         sample (a pair) adds the pair's sample for a posture template. structures keeps \
+         only the rows named. carry (a dataset: an MR of the first posture) lays another \
+         image on the first state (carry_registration: a register handle with the first state \
+         fixed; else carry_align rigid or scanner) and carries it along; with write and \
+         export_t it is written at that time as DICOM of its own modality. The model is kept \
+         as a handle (posture1) for posture_frame, posture_sample, posture_carry, \
+         posture_tables and render_view. \
          An interpolation between scans, for measuring along, not for planning."),
+    "posture_frame" => (posture_handle::FrameArgs, posture_handle::posture_frame, true,
+        "A posture model (its handle from build_posture_model or predict_posture) at time t: \
+         the posture parameter, each bone's turn and shift since the first state, each \
+         structure's first centroid where the path has it, the Jacobian's range and folded \
+         nodes; write puts the image at t and a structure set of the first dataset carried to \
+         it into the output folder as DICOM, marked as interpolated."),
+    "posture_sample" => (posture_handle::SampleArgs, posture_handle::posture_sample, false,
+        "Points carried by a posture model: points of the first state (LPS mm, the anchor \
+         frame) to where the path has them at t, or with inverse points at t back to the \
+         first state; with state_coordinates and t at a state, points at t in that state's own \
+         scanner coordinates. Each with its displacement and the local volume change \
+         (Jacobian)."),
+    "posture_carry" => (posture_handle::CarryArgs, posture_handle::posture_carry, true,
+        "Lay another image of a posture model's first position (an MR of the supine \
+         patient, from an open dataset) on its first state - by a registration handle with the \
+         first state fixed, by mutual information (align rigid, the default) or in the \
+         scanner's frame - and carry it along the path: render_view shows it (show carried), \
+         write puts it at t (default the last state) as DICOM of its own modality, at a state \
+         into that state's study and frame on its own grid. Only the geometry is carried."),
+    "posture_tables" => (posture_handle::TablesArgs, posture_handle::posture_tables, false,
+        "The tables of a kept posture model again, without building it: summary or full \
+         (detail), all rows or only the structures named (structures: names or patterns), \
+         with the bodies and joints among them."),
+    "close_posture" => (posture_handle::HandleArgs, posture_handle::close_posture, false,
+        "Let a kept posture model go (its handle), freeing the images it holds. At most four \
+         are kept; past that the oldest goes."),
     "build_posture_template" => (posture::TemplateArgs, posture::build_posture_template, false,
         "A posture template from a cohort: the samples build_posture_model wrote (sample: true, \
          one per patient's pair of scans in the two postures), found in files, folders or \
@@ -264,6 +309,15 @@ registry! {
     "list_posture_templates" => (NoArgs, posture::list_posture_templates, false,
         "The station's posture templates (the posture window's list): name, patients, bones \
          the template knows, a line of what it holds."),
+    "measure_posture_angles" => (posture::AnglesArgs, posture::measure_posture_angles, true,
+        "Anatomical posture parameters of one or more datasets from their own bone contours, \
+         no model built: per dataset the pelvic tilt (anterior pelvic plane from both ASIS and \
+         the pubic symphysis), the sacral slope (S1 plate), the lumbar lordosis L1-S1 and \
+         thoracic kyphosis T4-T12 (vertebral body endplates), each hip's flexion, abduction \
+         and rotation (femoral shaft and neck in the pelvis's frame), in degrees in that \
+         scan's own patient axes, and the change from the first. Bones named as \
+         TotalSegmentator or TG-263 name them (hip_left / Bone_Pelvic_L, vertebrae_L1 / \
+         VB_L1, sacrum, femur_left / Femur_L)."),
     "predict_posture" => (posture::PredictArgs, posture::predict_posture, true,
         "One scan moved as a posture template's cohort moved (lying to seated, say): its bones \
          walked out from a root along the relations the cohort knows, the organs with an offset \
@@ -273,7 +327,8 @@ registry! {
          write the model and the predicted image and structures; truth (the same patient \
          scanned in that posture) checks the prediction against it: Dice, centroid error and \
          the images' MAE beside no motion at all. The scan's bones must be contoured under \
-         the cohort's names. A cohort's average, not this patient's posture."),
+         the cohort's names. The model is kept as a handle (posture1) like \
+         build_posture_model's. A cohort's average, not this patient's posture."),
 
     // ---- output -------------------------------------------------------
     "export" => (output::ExportArgs, output::export, true,
