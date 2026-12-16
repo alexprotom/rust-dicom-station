@@ -78,8 +78,18 @@ jobs:
           echo "::error::the Snap Store could not be reached for LXD"
           exit 1
 
+      # In a release, the licences of every crate the package links
+      # (release.yml's `notices` job), which the build copies in. There is
+      # no such artifact in any other run, hence the step may fail.
+      - name: Download the third-party notices
+        continue-on-error: true
+        uses: actions/download-artifact@v5
+        with:
+          name: third-party-notices
+          path: .
+
       # snapcraft in a fresh LXD container: rustup, the GNOME SDK and the
-      # release build of both executables. Nothing is cached between runs.
+      # release build of the three executables. Nothing is cached between runs.
       - name: Build snap
         id: build
         uses: snapcore/action-build@v1

@@ -8,9 +8,10 @@ reconstructed cross-sections of the same ROIs.*
 
 ## The start screen
 
-With nothing loaded the window is two panels, **Input** and **Tools**, each a
-wide button over a pair of narrow ones. The wide button is the one that
-starts the work; the two below it are the shortcuts.
+With nothing loaded the window is two panels, **Input** and **Tools**.
+*Input* is a wide button over a pair of narrow ones: the wide button is the
+one that starts the work, the two below it are the shortcuts. *Tools* is
+four buttons, two by two.
 
 **Input**
 
@@ -77,8 +78,13 @@ The scan:
    number order, so a folder numbers its series the same way on every
    machine, whatever order the disk lists the files in.
 3. **Volume reconstruction.** Slices are decoded in parallel (`rayon`) -
-   compressed transfer syntaxes (JPEG lossless, RLE, …) via `dicom-rs`'s
-   pure-Rust decoders - sorted by projection onto the true slice normal (cross
+   compressed transfer syntaxes via `dicom-rs`'s pure-Rust decoders: JPEG
+   baseline, extended and lossless, RLE lossless, deflated explicit VR,
+   JPEG 2000 (lossless and lossy, Part 1 and 2) and High-Throughput JPEG
+   2000 (OpenJPEG's own code ported to Rust, the `openjp2` crate); JPEG-LS
+   is not supported (its decoder, CharLS, is a C++ library this program
+   does not link), and a file in it is reported as one that could not be
+   decoded - sorted by projection onto the true slice normal (cross
    product of the ImageOrientationPatient row/column vectors), checked for
    uniform spacing and consistent dimensions, and rescaled to HU with the
    per-file rescale slope/intercept. When that rescale lands on integers
@@ -193,7 +199,7 @@ scrubber** drawn over its bottom edge; the plane and workspace name in the
 top-left corner is white in every pane, the edge labels keep their colour.
 The corner buttons (named on hover), right to left: **⛶ / ⊞** maximizes the
 pane and restores the layout, **✖** takes it out of its row (every pane has
-it, folded bar or not; *Settings ▸ View layout* puts a plane back, the
+it while its bar is unfolded; *Settings ▸ View layout* puts a plane back, the
 toolbar's *3D* the scene, a click in the data tree a planar or additional
 pane; a row's last pane stays), **◀ / ▶** folds the rest of the bar away and
 brings it back - one switch for every pane, remembered between runs, and
@@ -246,6 +252,13 @@ has sits under them, wrapping onto another line where a pane is narrow:
 **Opacity** with its percentage, **Structures**, and **Dose** / **Isodose**
 where the workspace carries a dose. **Structures** lays the per-structure
 opacity panel down the pane's right-hand edge, one slider per structure.
+While *Isodose* is on, a line below holds **Shells**, the isodose shells'
+own opacity. While a registration is active and the scene shows one of its
+two images, another line holds **B mapped** (B being the other workspace's letter:
+its structures carried into this scene through the registration, with a
+slider for their own opacity) and, where the scene shows the fixed image,
+**Field** (the deformation field as arrows; see
+[registration.md](registration.md#the-fusion-overlay-and-the-vector-field)).
 
 A pane keeps its scene between frames, and so its camera too, for as long as
 it stays in the row (taken out, the scene is dropped; put back, it is made
@@ -265,12 +278,12 @@ editor's drawn axis is shown in it.
 The *Opacity* slider is the whole scene's; the **Structures** toggle opens
 a panel with one slider per structure on top of that, so the target can
 fade while a chamber volume stays solid (*All 100 %* clears them). With a
-dose in the workspace, **Dose on the surface** colours every surface by the
+dose in the workspace, **Dose** colours every surface by the
 dose that lands on it, on the
-colorwash's scale (its colour map and range), and **Isodose surfaces** adds the active dose as translucent
+colorwash's scale (its colour map and range), and **Isodose** adds the active dose as translucent
 shells at the isodose lines switched on in the Dose and plan display, in their
 colours and relative to the same reference dose, with their own opacity
-slider; they follow a change of dose, reference or lines by themselves.
+slider (**Shells**); they follow a change of dose, reference or lines by themselves.
 
 **Window/level.** Right-drag on any view adjusts interactively
 (x = width, y = center); the toolbar offers numeric fields and the presets of
@@ -328,7 +341,7 @@ right panel, below, whose charts go to the row's chart pane). Each opens as
 a window of the operating system in its own right, with its own title bar and
 task-bar entry, to be dragged onto a second or third monitor, resized or
 maximized there, and left open beside the images while the main window keeps
-all six viewports. Any number can be open at once, on any mix of screens, and
+its rows of panes. Any number can be open at once, on any mix of screens, and
 each one reopens at the size and place it was last left - on the monitor it
 was left on. Closing a window closes that tool alone. Each has a **📌 Keep
 on top** switch in its top right corner: on, the window stays above the
@@ -337,8 +350,8 @@ window opens and is not remembered between runs.
 
 Every window of the program is titled the same way: **Rust DICOM Station:**
 followed by what the window is - *Viewer* for the main one, then *Picture
-Archiving and Communication System (PACS)*, *Downloaded models*, *DRR -
-workspace A*, and so on.
+Archiving and Communication System (PACS)*, *Downloaded models*, *Posture
+model*, and so on.
 
 **Status bar.** Patient coordinates, voxel indices, the image value (in HU
 for a CT; *MR value 812* for an MR, whose values have no unit), the
@@ -428,7 +441,9 @@ RT structures and segments alike, followed by the line that says which of
 the two they act on. The *Tools* menu keeps
 what is about files and folders rather than the images on screen, each a
 window: **🏥 PACS**, **📦 Downloaded models**, **🔏 Anonymize DICOM folder**,
-**📐 Generate test data** and **📥 Download test data** (*Export DICOM*,
+**🎞 Posture model** (a window with a workspace of its own, see
+[posture-model.md](posture-model.md)), **📐 Generate test data** and
+**📥 Download test data** (*Export DICOM*,
 *Save to the PACS*, *Save image* and the 2D contours' outputs are in the
 *Save* menu; see [export-and-tools.md](export-and-tools.md#where-saving-lives)).
 
@@ -935,8 +950,8 @@ One row carries the lot, the same for both kinds: **All · None · Copy to ·
 Move to · 🗑 · *n* selected**, plus **💾** for segmentations, which exports
 the ticked segments as their own SEG file. *Copy to* and *Move to* open the
 destination submenu described below. The buttons grey out when nothing is
-ticked. Ctrl+Z undoes the last stroke, *Copy to ▶ an RT structure set* is
-what →RS did, and **🗑** deletes the ticked rows. Clicking an item's **name**
+ticked. Ctrl+Z undoes the last stroke, *Copy to ▶ an RT structure set* traces
+ticked segments into contours, and **🗑** deletes the ticked rows. Clicking an item's **name**
 selects it - the segment or the structure the drawing tools and the
 Structure editor work on next, whichever kind it is - independently of
 whether it is shown. Under a study whose images are not on screen a structure's name

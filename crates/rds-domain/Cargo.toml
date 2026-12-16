@@ -20,7 +20,7 @@ anyhow = "1.0"
 dicom-core = "0.10"
 dicom-dictionary-std = "0.10"
 dicom-object = "0.10"
-dicom-pixeldata = { version = "0.10", features = ["native", "rayon"] }
+dicom-pixeldata = { version = "0.10", features = ["native", "rayon", "openjp2"] }  # openjp2: JPEG 2000, a pure-Rust port of OpenJPEG
 dicom-transfer-syntax-registry = "0.10"  # read data sets that carry no file meta group (see dicomfile.rs)
 # The DRR workflow step writes its renderings as PNG.
 image = { version = "0.25", default-features = false, features = ["png"] }

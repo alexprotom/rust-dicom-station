@@ -2,18 +2,21 @@
 
 ## Versioning
 
-The application version is defined in the root `Cargo.toml`:
+The application version is defined once, for the whole workspace, in the
+root `Cargo.toml`:
 
 ```toml
-[package]
-name = "rust-dicom-station"
-version = "0.1.0"
+[workspace.package]
+version = "0.12.16"
 ```
 
-GitHub Actions uses this value to create the GitHub Release tag:
+The root package and the domain crate take it with `version.workspace =
+true`. It has to stay the first `version = "..."` line of the file: the
+workflows and the packaging scripts read it with `sed` as the first such
+line. GitHub Actions uses this value to create the GitHub Release tag:
 
 ```text
-Cargo.toml version 0.1.0 -> Git tag v0.1.0
+Cargo.toml version 0.12.16 -> Git tag v0.12.16
 ```
 
 The version is **not incremented automatically**. It must be updated manually before merging a release into `main`.
@@ -65,6 +68,7 @@ The workflow:
 
 1. Reads the version from `Cargo.toml`.
 2. Checks that the version has not already been released.
+   Beside the builds, writes `THIRD-PARTY-NOTICES.txt`, the licence of every crate the packages link with its full text, by cargo-about from `Cargo.lock` (job `notices`, `packaging/notices/`); every package job below copies it in, and a crate under a licence not accepted in `packaging/notices/about.toml` stops the release here.
 3. Builds the Windows installer and the winget manifests for it.
 4. Builds the Linux AppImage (`packaging/linux/appimage/build-appimage.sh`).
 5. Builds the two macOS disk images, signed and notarised when the `MACOS_*` secrets are set (see [macOS](#macos)).
@@ -90,6 +94,7 @@ rust-dicom-station-X.Y.Z-ios.ipa
 rust-dicom-station-X.Y.Z-winget-manifests.zip
 rust-dicom-station.rb
 SHA256SUMS
+THIRD-PARTY-NOTICES.txt
 ```
 
 Models are not included in the release artifacts. They are downloaded by the application when required and stored in the configured models directory.
@@ -150,7 +155,7 @@ From then on the `winget` job of the release workflow submits the manifests zip 
 
 ## Snap Store
 
-The snap is `rust-dicom-station` ([docs/snap.md](snap.md)). The `snap` job of the release workflow runs [snap.yml](../.github/workflows/snap.yml), which builds it, installs it on the runner, starts both commands, and releases it to the `stable` channel, or to the channel named by the repository variable `SNAP_CHANNEL`. The GitHub Release does not wait for it, and the snap is not one of the release's files: users get it from the store.
+The snap is `rust-dicom-station` ([docs/snap.md](snap.md)). The `snap` job of the release workflow runs [snap.yml](../.github/workflows/snap.yml), which builds it, installs it on the runner, starts its three commands, and releases it to the `stable` channel, or to the channel named by the repository variable `SNAP_CHANNEL`. The GitHub Release does not wait for it, and the snap is not one of the release's files: users get it from the store.
 
 ```text
 sudo snap install rust-dicom-station

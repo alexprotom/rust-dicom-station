@@ -138,9 +138,8 @@ once gives.
 
 ## Validation
 
-Neither set of weights could be downloaded on the development machines
-(Hugging Face is not reachable from them), so both ports were validated
-against the reference code itself:
+Both ports were first validated against the reference code itself, before
+the published weights could be fetched to a development machine:
 
 * **nnInteractive session** - the reference session (nninteractive 2.6.0)
   and this one were run side by side on a synthetic 30 × 40 × 26 image with
@@ -165,7 +164,15 @@ against the reference code itself:
   stitching, the positive-component filter) gives the same mask
   (`tests/data/vista-points.safetensors`).
 
-A run with the published weights on a real case is the remaining check.
+The published weights were then run on a CT of the example patient against
+the reference packages ([auto-segmentation.md](auto-segmentation.md#validation)):
+VISTA-3D's point mode with one click in the pulmonary artery gives the same
+122 063 voxels as MONAI's pipeline, and nnInteractive's network on a
+96-cubed patch with a point prompt agrees with PyTorch to 1.7 × 10⁻⁵ of the
+logits' range, the argmax differing at one voxel of 884 736. A full
+192-cubed nnInteractive session with the published weights did not fit the
+8 GB validation machine, in Python as in Rust: the session around the
+network is the one checked above with the stand-in network.
 
 ## Licences
 

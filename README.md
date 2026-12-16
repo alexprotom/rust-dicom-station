@@ -107,7 +107,10 @@ See [Building from source](#building-from-source) below.
 
 ## What it does
 
-* **Viewing** - parallel DICOM loading (compressed syntaxes included), true
+* **Viewing** - parallel DICOM loading (compressed pixel data included:
+  JPEG baseline, extended and lossless, RLE, deflate, JPEG 2000 and
+  High-Throughput JPEG 2000, all with pure-Rust decoders; JPEG-LS is not
+  supported, its only decoder being a C++ library), true
   patient-space geometry, linked axial / sagittal / coronal views in rows you
   lay out yourself (up to eight panes each, the 3D scene and a chart pane
   among them), W/L
@@ -166,6 +169,14 @@ See [Building from source](#building-from-source) below.
   The 4 × 4 transform can also be typed in by hand and used in
   place of a recovered one - in the registration, in propagation and in
   transfer by relationship.
+* **2D/3D and planar images** - the CT's pose from kV radiographs, a
+  room-mounted pair or portal images, by intensity (six measures, the
+  projector on the CPU or the GPU), by implanted markers or both, read as
+  IEC 61217 couch corrections and filed with the study as setups; 2D
+  contours on radiographs, drawn or projected from the CT's structures,
+  saved and read as presentation states (GSPS); radiographs registered to
+  each other, two such matches read as a setup; a course's treatment
+  sessions put together by day in the tree.
 * **Structure propagation** - contours and segmentations carried through a
   registration by per-voxel pull-back (no holes, any two grids), optionally
   refined on an enclosing structure first; or transferred by relationship,
@@ -177,6 +188,13 @@ See [Building from source](#building-from-source) below.
   charts in a pane beside the images; structure comparison (Dice, HD95,
   surface distance) and a details table of every structure, each a module
   that lights the structures it is about in the views.
+* **Posture model** - *Tools ▸ Posture model*: a continuous, invertible
+  path between studies of one patient in different positions (lying and
+  upright, say): the bones as rigid bodies on screws blended into a
+  stationary velocity field, a residual on top, played live on the GPU;
+  tables of what each structure, bone and joint did (anatomical angles,
+  WEPL along a beam); templates from a cohort that predict a second
+  position from one scan.
 * **Workflows** - the program's own steps wired into a graph in a node
   editor (*Workflows* in the menu bar): read a folder, find the image, the
   4D group and the structures, segment (by class or by name), register,
@@ -204,8 +222,9 @@ See [Building from source](#building-from-source) below.
   export; the curves in the row's chart pane, maximizable to the whole
   window; verified against an analytic phantom.
 * **Segmentation** - spacing-aware 2D / 3D brush and eraser, geodesic region
-  growing, undo, live 3D surfaces, mask ⇄ RTSTRUCT, DICOM SEG import and
-  export (binary and fractional). The Structure editor edits a segment as a
+  growing, undo, live 3D surfaces, mask ⇄ RTSTRUCT, DICOM SEG import
+  (binary, and fractional read at half its maximum) and export (binary).
+  The Structure editor edits a segment as a
   whole the way it edits a structure: keep the largest piece, fill the holes,
   grow or shrink by millimetres, or trace it into contours and carry on.
 * **Structure algebra** - union / intersection / subtraction / symmetric
@@ -221,8 +240,9 @@ See [Building from source](#building-from-source) below.
   chambers, coronary arteries, tissue types... with your licence number),
   the nnU-Net v1 tumour and organ models (MSD liver, lung, pancreas,
   colon, KiTS, BTCV, SegTHOR), MRSegmentator, lungmask, MONAI's whole-body
-  SegResNet, CT-FM, VISTA-3D and NV-Segment-CTMR, plus any nnU-Net v2
-  model folder of your own; official weights converted without Python, a
+  SegResNet, CT-FM, VISTA-3D and NV-Segment-CTMR, plus nnU-Net v2 model
+  folders of your own (3-D, one input channel, a plain or residual-encoder
+  U-Net); official weights converted without Python, a
   SIMD CPU engine or a wgpu GPU path (no CUDA), TG-263 names on request;
   mean Dice 0.9995 against TotalSegmentator, lungmask identical voxel for
   voxel.
@@ -233,16 +253,19 @@ See [Building from source](#building-from-source) below.
   box a structure on one slice, refine with include / exclude clicks,
   follow it through the stack at native resolution.
 * **Interactive segmentation** - nnInteractive and VISTA-3D's point mode
-  rebuilt natively: click, box, scribble or lasso in any view, positive or
-  negative, and every prompt refines the same 3-D object.
+  rebuilt natively: click, box, scribble or lasso in any view (VISTA-3D
+  takes clicks), positive or negative, and every prompt refines the same
+  3-D object.
 * **Synthetic CT** - TotalSynth (the ImpactSynth apps) rebuilt natively
   with KonfAI's prediction recipe: a CT from MR or CBCT, brain to pelvis,
   written as a new CT series of the study on the same frame of reference,
   then judged against a CT of the patient (HU errors per tissue class, SSIM,
   water-equivalent thickness, organ Dice); folders of your own fine-tuned
   checkpoints run the same way.
-* **Tools** - DICOM export with an editable tag table, a model manager for
-  every downloadable weight, a folder anonymizer with consistent UID
+* **Tools** - DICOM export with an editable tag table; structures as
+  surfaces for other programs (STL, OBJ, OpenUSD in patient millimetres,
+  tagged for 3D Slicer; a 4D group as one animated USD layer); a model
+  manager for every downloadable weight, a folder anonymizer with consistent UID
   regeneration, a synthetic RT-study generator; every tool window can be
   moved to its own monitor, and everything that works on the images on
   screen - the structure tools, motion, DVH, the workflow run - lives in the
@@ -284,19 +307,20 @@ Structure Set per phase and the matching ten-phase 4DCBCT
 ([docs/example-data.md](docs/example-data.md)) - and *Tools ▶ 📥 Download
 test data* fetches that folder from GitHub into an installed copy.
 
-To try prompt segmentation on the bundled patient: put the crosshair on the
-tumor, unfold *💬 Prompt segmentation* in the Structure auto tools module
+To try prompt segmentation on the bundled patient: turn on *Modules ▸
+Structure auto tools* (no module is on in a fresh install), put the
+crosshair on the tumor, unfold *💬 Prompt segmentation* in that module
 (right panel), prompt **Box**, **▶ Segment**.
 The engines fetch their weights on first use into one model folder
 (`%LOCALAPPDATA%\RustDICOMStation\models` on Windows,
 `~/.local/share/RustDICOMStation/models` on Linux,
 `~/Library/Application Support/RustDICOMStation/models` on macOS,
-`~/snap/rust-dicom-station/common/data/models` in the snap), movable from any tool window; each engine also has a headless CLI in [examples/](examples/).
+`~/snap/rust-dicom-station/common/data/models` in the snap), movable from any engine's section (*Model folder*) or *Tools ▸ Downloaded models*; each engine also has a headless CLI in [examples/](examples/).
 
 If the program will not start at all, it is almost certainly one thing: a
 Windows machine advertising a Vulkan driver that cannot create a device. It
 now falls back to Direct3D 12 by itself, the installer asks which backend to
-use, and *View ▸ Graphics backend* changes it afterwards - see
+use, and *Settings ▸ Graphics backend* changes it afterwards - see
 [docs/viewer.md](docs/viewer.md#graphics-backend).
 
 ## Documentation
@@ -325,7 +349,7 @@ https://alexprotom.github.io/rust-dicom-station/
 | [docs/synthetic-ct.md](docs/synthetic-ct.md) | Synthetic CT from MR or CBCT: TotalSynth, the module, the recipe, the evaluation against a CT, validation, licensing |
 | [docs/pacs.md](docs/pacs.md) | This station's PACS: the window, where and how the studies are stored, filing, loading, sending changes back |
 | [docs/pacs-server.md](docs/pacs-server.md) | The PACS server: setting it up on a network and over the internet, pairing stations, mirror and sync, tasks run on the server, security |
-| [docs/export-and-tools.md](docs/export-and-tools.md) | DICOM export, the model manager, anonymizer, test-data generator and download |
+| [docs/export-and-tools.md](docs/export-and-tools.md) | DICOM export, structures as surfaces (STL, OBJ, OpenUSD), the model manager, anonymizer, test-data generator and download |
 | [docs/workflows.md](docs/workflows.md) | Workflows: the node editor, the steps, running in the background or step by step, reruns, batches, the run folder, the heart-anchored example |
 | [docs/mcp.md](docs/mcp.md) | The MCP server: tools, the heart workflow prompt, patient-identity safety, configuration |
 | [docs/architecture.md](docs/architecture.md) | Design, functional overview, module map, threading, the model folder, conventions, testing |
@@ -342,8 +366,11 @@ https://alexprotom.github.io/rust-dicom-station/
 
 The code is MIT-licensed. The MIT License 
 covers this project's own code; the third-party Rust libraries RDS depends on
-keep their own licences, reproduced in
-[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). If you publish work
+keep their own licences, reproduced in full in `THIRD-PARTY-NOTICES.txt`:
+an asset of every release and a file of every package (beside the program
+on Windows, under `usr/share/doc/rust-dicom-station/` in the AppImage and
+the snap, in the app bundle's `Resources` on macOS, in the APK's `assets`),
+made from `Cargo.lock` by cargo-about (`packaging/notices/generate.sh`). If you publish work
 produced with RDS, a citation is appreciated: see
 [CITATION.cff](CITATION.cff).
 

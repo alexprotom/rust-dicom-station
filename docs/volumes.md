@@ -96,7 +96,7 @@ the source image on the source side and the destination image on the deformed si
 
 ### From a mask back to contours
 
-When a mask is filed as contours (*→RS*, or a propagation landed as a structure set),
+When a mask is filed as contours (*Copy to ▸ an RT structure set*, *▣ To RT structure*, or a propagation landed as a structure set),
 `segmentation::mask_to_roi` writes, on every slice, the outline of the set voxels themselves,
 traced along the voxel edges, with collinear points merged. The outline encloses exactly the
 voxels, so rasterizing it with the rule above returns the same mask, and its voxels-based volume

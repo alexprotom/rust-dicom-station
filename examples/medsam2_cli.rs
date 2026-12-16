@@ -3,7 +3,7 @@
 //! ```text
 //! cargo run --release --example medsam2_cli -- <DICOM_DIR> \
 //!     [--models DIR] [--variant latest|ct-lesion|mri-liver|flare25-recist|2411|eff-tiny|eff-small] \
-//!     [--device auto|gpu|cpu] [--slice N] [--box r0,c0,r1,c1] [--point r,c] \
+//!     [--device auto|gpu|cpu] [--slice N] [--box r0,c0,r1,c1] [--point r,c] [--mask SPEC] \
 //!     [--window LO,HI] [--preset NAME] [--range FIRST,LAST] [--max-slices N] \
 //!     [--all-slices] [--forward-only] [--threshold F] [--no-cleanup] [--out FILE]
 //! ```
@@ -13,6 +13,12 @@
 //! axial slices in reading order, which for an ordinary head-first-supine
 //! CT is the acquisition order. `--out` writes a raw `u8` mask on the
 //! original volume's grid, one byte per voxel in `Volume::data` order.
+//!
+//! `--mask SPEC` prompts with a contour already drawn instead of a box: SPEC
+//! is a structure of the folder's structure set, by name (any case), or a
+//! file of one byte per voxel on the volume's grid, as `--out` writes one.
+//! It is read on `--slice N`, or without one on the slice where it covers
+//! the most; the engine takes that slice of it as the prompt's mask.
 
 use std::path::PathBuf;
 
@@ -42,6 +48,7 @@ fn main() -> anyhow::Result<()> {
     let mut slice: Option<usize> = None;
     let mut boxed: Option<Vec<f32>> = None;
     let mut point: Option<Vec<f32>> = None;
+    let mut mask_spec: Option<String> = None;
     let mut window: Option<Window> = None;
     let mut cfg = Config::default();
     let mut device = DevicePref::Auto;
@@ -61,6 +68,7 @@ fn main() -> anyhow::Result<()> {
             "--slice" => slice = Some(args.next().unwrap().parse()?),
             "--box" => boxed = Some(numbers(&args.next().unwrap(), 4, "--box")),
             "--point" => point = Some(numbers(&args.next().unwrap(), 2, "--point")),
+            "--mask" => mask_spec = Some(args.next().unwrap()),
             "--window" => {
                 let v = numbers(&args.next().unwrap(), 2, "--window");
                 window = Some(Window::new(v[0], v[1]));
@@ -85,7 +93,7 @@ fn main() -> anyhow::Result<()> {
                 eprintln!(
                     "usage: medsam2_cli <DICOM_DIR> [--models DIR] [--variant NAME] \
                      [--device auto|gpu|cpu] [--slice N] [--box r0,c0,r1,c1] [--point r,c] \
-                     [--window LO,HI] [--preset NAME] [--range FIRST,LAST] [--max-slices N] \
+                     [--mask STRUCTURE|FILE] [--window LO,HI] [--preset NAME] [--range FIRST,LAST] [--max-slices N] \
                      [--all-slices] [--forward-only] [--threshold F] [--no-cleanup] \
                      [--out FILE]"
                 );
@@ -110,17 +118,64 @@ fn main() -> anyhow::Result<()> {
         prepared.dims, prepared.spacing, window.lower, window.upper
     );
 
-    let slice = slice.unwrap_or(prepared.dims[0] / 2);
+    // A contour already drawn, on the volume's grid: a structure of the
+    // folder's sets by name, or a mask file as `--out` writes one.
+    let drawn: Option<Vec<u8>> = match &mask_spec {
+        None => None,
+        Some(spec) if std::path::Path::new(spec).is_file() => {
+            let bytes = std::fs::read(spec)?;
+            let want = vol.dims[0] * vol.dims[1] * vol.dims[2];
+            anyhow::ensure!(
+                bytes.len() == want,
+                "{spec} holds {} bytes; a mask of this volume holds {want}",
+                bytes.len()
+            );
+            Some(bytes)
+        }
+        Some(spec) => {
+            let roi = study
+                .structure_sets
+                .iter()
+                .flat_map(|ss| ss.rois.iter())
+                .find(|r| r.name.eq_ignore_ascii_case(spec))
+                .ok_or_else(|| anyhow::anyhow!("no structure {spec:?} and no such file"))?;
+            let mask = rust_dicom_station::segmentation::rasterize_roi(&vol.grid(), roi)
+                .ok_or_else(|| anyhow::anyhow!("{spec} has no contours to fill"))?;
+            Some(mask)
+        }
+    };
+    // Without `--slice`, a mask is read where it covers the most.
+    let slice = match (slice, &drawn) {
+        (Some(s), _) => s,
+        (None, Some(m)) => (0..prepared.dims[0])
+            .max_by_key(|&s| {
+                let on = prepared.slice_from_volume_mask(m, vol, s);
+                // Ties to the lower slice, so the choice does not depend
+                // on the order `max_by_key` keeps.
+                (on.iter().filter(|v| **v != 0).count(), std::cmp::Reverse(s))
+            })
+            .unwrap_or(0),
+        (None, None) => prepared.dims[0] / 2,
+    };
     anyhow::ensure!(
         slice < prepared.dims[0],
         "slice {slice} is outside a stack of {}",
         prepared.dims[0]
     );
     let (rows, cols) = (prepared.dims[1] as f32, prepared.dims[2] as f32);
-    let prompt = match (&boxed, &point) {
-        (Some(b), _) => EnginePrompt::Points(PixelPrompt::box_corners(b[0], b[1], b[2], b[3])),
-        (None, Some(p)) => EnginePrompt::Points(vec![PixelPrompt::positive(p[0], p[1])]),
-        (None, None) => {
+    let prompt = match (&drawn, &boxed, &point) {
+        (Some(m), _, _) => {
+            let on = prepared.slice_from_volume_mask(m, vol, slice);
+            let px = on.iter().filter(|v| **v != 0).count();
+            anyhow::ensure!(px > 0, "the mask has nothing on slice {slice}");
+            eprintln!("prompting with the mask on slice {slice}: {px} pixels");
+            EnginePrompt::Mask(on)
+        }
+        (None, Some(b), _) => {
+            EnginePrompt::Points(PixelPrompt::box_corners(b[0], b[1], b[2], b[3]))
+        }
+        (None, None, Some(p)) => EnginePrompt::Points(vec![PixelPrompt::positive(p[0], p[1])]),
+        (None, None, None) => {
             // A box over the middle half of the slice: a legitimate prompt,
             // and it makes the tool useful with no arguments.
             eprintln!("no prompt given; boxing the middle half of slice {slice}");

@@ -75,6 +75,40 @@ jobs:
           echo "Tag $TAG is available."
 
   # ==========================================================================
+  # Third-party notices
+  # ==========================================================================
+  # The licence of every crate the packages link, with its full text, by
+  # cargo-about from Cargo.lock (packaging/notices/). One file, made once:
+  # every package job downloads it and copies it in, and the release carries
+  # it as an asset. A crate under a licence not accepted in about.toml fails
+  # this job, and with it the release.
+  notices:
+    name: Third-party notices
+    needs: version
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # The binary is behind the crate's `cli` feature.
+      - name: Install cargo-about
+        run: cargo install cargo-about --locked --features cli
+
+      - name: Write THIRD-PARTY-NOTICES.txt
+        run: bash packaging/notices/generate.sh
+
+      - name: Upload the notices
+        uses: actions/upload-artifact@v4
+        with:
+          name: third-party-notices
+          path: THIRD-PARTY-NOTICES.txt
+          if-no-files-found: error
+
+  # ==========================================================================
   # Windows release
   # ==========================================================================
   # The viewer and the installer are separate Cargo workspaces with separate
@@ -150,7 +184,7 @@ jobs:
 
   windows:
     name: Windows installer
-    needs: [version, windows-viewer, windows-setup]
+    needs: [version, windows-viewer, windows-setup, notices]
     runs-on: windows-latest
 
     steps:
@@ -168,6 +202,13 @@ jobs:
         with:
           name: windows-setup-exe
           path: built/setup
+
+      # rds-pack takes LICENSE.txt and THIRD-PARTY-NOTICES.txt from --repo.
+      - name: Download the third-party notices
+        uses: actions/download-artifact@v5
+        with:
+          name: third-party-notices
+          path: .
 
       # rds-pack combines rds-setup.exe with the viewer and the payload. It
       # needs no toolchain: it is one of the executables just downloaded.
@@ -218,7 +259,7 @@ jobs:
   # ==========================================================================
   linux:
     name: Linux AppImage
-    needs: version
+    needs: [version, notices]
     runs-on: ubuntu-latest
     # Built inside Ubuntu 20.04, not on the runner's own newer Ubuntu. An
     # executable asks at run time for the C library it was linked against,
@@ -270,6 +311,13 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
+      # Copied into the AppDir by build-appimage.sh.
+      - name: Download the third-party notices
+        uses: actions/download-artifact@v5
+        with:
+          name: third-party-notices
+          path: .
+
       # packaging/linux/appimage/build-appimage.sh: the release build of the
       # three executables, the AppDir (desktop entry, icon, the AppRun that
       # routes `mcp` and `pacs` to the servers), the window-system libraries
@@ -309,7 +357,7 @@ jobs:
   # (docs/snap.md). The GitHub Release below does not wait for it.
   snap:
     name: Snap
-    needs: version
+    needs: [version, notices]
     uses: ./.github/workflows/snap.yml
     with:
       channel: ${{ vars.SNAP_CHANNEL || 'stable' }}
@@ -326,7 +374,7 @@ jobs:
   # GitHub Release waits for it, like for Windows and Linux.
   android:
     name: Android
-    needs: version
+    needs: [version, notices]
     uses: ./.github/workflows/android.yml
     with:
       version: ${{ needs.version.outputs.version }}
@@ -343,7 +391,7 @@ jobs:
   # for Windows, Linux and Android.
   macos:
     name: macOS
-    needs: version
+    needs: [version, notices]
     uses: ./.github/workflows/macos.yml
     with:
       version: ${{ needs.version.outputs.version }}
@@ -361,7 +409,7 @@ jobs:
   # runner fewer to wait for.)
   ios:
     name: iOS
-    needs: version
+    needs: [version, notices]
     uses: ./.github/workflows/ios.yml
     with:
       version: ${{ needs.version.outputs.version }}
@@ -374,6 +422,7 @@ jobs:
     name: Create GitHub Release
     needs:
       - version
+      - notices
       - windows
       - linux
       - android
@@ -417,6 +466,13 @@ jobs:
         uses: actions/download-artifact@v5
         with:
           name: ios-ipa
+          path: release
+
+      # An asset of its own: the licences of the crates every package links.
+      - name: Download the third-party notices
+        uses: actions/download-artifact@v5
+        with:
+          name: third-party-notices
           path: release
 
       - name: Download winget manifests

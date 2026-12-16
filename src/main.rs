@@ -150,7 +150,7 @@ fn main() -> eframe::Result<()> {
     eprintln!(
         "rust-dicom-station: no graphics backend on this machine could open a window. \
          Set {}=dx12 (or vulkan, or opengl) to force one, or choose it under \
-         View > Graphics backend after the program starts.",
+         Settings > Graphics backend after the program starts.",
         gfx::ENV_VAR
     );
     Err(first.expect("candidates() is never empty"))

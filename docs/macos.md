@@ -77,14 +77,14 @@ incomplete download is the first thing to rule out - the release's
 name, and holding ⌥ while the *Go* menu is open lists it.
 
 Models are not in the disk image. They are downloaded on first use into the
-folder above, or into whatever *Model manager* points at, exactly as on the
+folder above, or into whatever *Tools ▸ Downloaded models* points at, exactly as on the
 other platforms.
 
 ## Graphics
 
 Metal, and only Metal. Apple deprecated OpenGL and never shipped Vulkan, and
 `wgpu` reaches neither on macOS without a translation layer this program
-does not link - so *View ▸ Graphics backend* offers *Automatic* and *Metal*
+does not link - so *Settings ▸ Graphics backend* offers *Automatic* and *Metal*
 there and nothing else, and the start-up fallback that saves a Windows
 machine with a broken Vulkan driver has nothing to fall back to. This is not
 a limitation in practice: every Mac that runs macOS 12 has a working Metal

@@ -5,7 +5,9 @@
 //! 1. rasterize the planar contours into a patient-axis-aligned binary mask
 //!    (even-odd scanline fill, contours extruded to the nearest mask layers);
 //! 2. extract the boundary surface with the **surface nets** algorithm
-//!    (one vertex per mixed cell, quads across sign-changing grid edges);
+//!    (one vertex per mixed cell, quads across sign-changing grid edges,
+//!    wound counter-clockwise seen from outside in grid index order, so a
+//!    closed surface encloses a positive volume unless the grid is mirrored);
 //! 3. Laplacian smoothing (3 iterations) to remove voxel staircase artifacts;
 //! 4. area-weighted per-vertex normals for Gouraud shading.
 //!
@@ -428,14 +430,25 @@ fn net_surface(
         return None;
     }
 
-    // Quads across sign-changing grid edges (two-sided shading downstream,
-    // so winding does not need to be globally consistent).
+    // Quads across sign-changing grid edges, each wound counter-clockwise
+    // seen from outside (from the inside corner of its edge towards the
+    // outside one): the scene's light is two-sided and would not care, but
+    // the normals below average over the triangles, and a surface written
+    // out for another program (`crate::surface_export`: STL, OBJ, USD)
+    // must be closed and outward for its volume and its back faces. As
+    // listed, the four cells round an x-, y- and z-edge face +x, -y and +z
+    // (in grid index order); `outward` says whether that is the outside.
     let mut tris: Vec<[u32; 3]> = Vec::new();
-    let mut quad = |c: [i64; 4]| {
+    let mut quad = |c: [i64; 4], outward: bool| {
         if c.iter().all(|&v| v >= 0) {
             let v = [c[0] as u32, c[1] as u32, c[2] as u32, c[3] as u32];
-            tris.push([v[0], v[1], v[2]]);
-            tris.push([v[0], v[2], v[3]]);
+            if outward {
+                tris.push([v[0], v[1], v[2]]);
+                tris.push([v[0], v[2], v[3]]);
+            } else {
+                tris.push([v[0], v[2], v[1]]);
+                tris.push([v[0], v[3], v[2]]);
+            }
         }
     };
     for k in 1..gz - 1 {
@@ -443,30 +456,39 @@ fn net_surface(
             for i in 1..gx - 1 {
                 // x-edge
                 if i + 1 < gx && corner(i, j, k) != corner(i + 1, j, k) {
-                    quad([
-                        cell_vert[cell_at(i, j - 1, k - 1)],
-                        cell_vert[cell_at(i, j, k - 1)],
-                        cell_vert[cell_at(i, j, k)],
-                        cell_vert[cell_at(i, j - 1, k)],
-                    ]);
+                    quad(
+                        [
+                            cell_vert[cell_at(i, j - 1, k - 1)],
+                            cell_vert[cell_at(i, j, k - 1)],
+                            cell_vert[cell_at(i, j, k)],
+                            cell_vert[cell_at(i, j - 1, k)],
+                        ],
+                        corner(i, j, k),
+                    );
                 }
                 // y-edge
                 if j + 1 < gy && corner(i, j, k) != corner(i, j + 1, k) {
-                    quad([
-                        cell_vert[cell_at(i - 1, j, k - 1)],
-                        cell_vert[cell_at(i, j, k - 1)],
-                        cell_vert[cell_at(i, j, k)],
-                        cell_vert[cell_at(i - 1, j, k)],
-                    ]);
+                    quad(
+                        [
+                            cell_vert[cell_at(i - 1, j, k - 1)],
+                            cell_vert[cell_at(i, j, k - 1)],
+                            cell_vert[cell_at(i, j, k)],
+                            cell_vert[cell_at(i - 1, j, k)],
+                        ],
+                        !corner(i, j, k),
+                    );
                 }
                 // z-edge
                 if k + 1 < gz && corner(i, j, k) != corner(i, j, k + 1) {
-                    quad([
-                        cell_vert[cell_at(i - 1, j - 1, k)],
-                        cell_vert[cell_at(i, j - 1, k)],
-                        cell_vert[cell_at(i, j, k)],
-                        cell_vert[cell_at(i - 1, j, k)],
-                    ]);
+                    quad(
+                        [
+                            cell_vert[cell_at(i - 1, j - 1, k)],
+                            cell_vert[cell_at(i, j - 1, k)],
+                            cell_vert[cell_at(i, j, k)],
+                            cell_vert[cell_at(i - 1, j, k)],
+                        ],
+                        corner(i, j, k),
+                    );
                 }
             }
         }

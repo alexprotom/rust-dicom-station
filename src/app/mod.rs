@@ -114,6 +114,7 @@ mod slot;
 mod snapshot;
 mod stats;
 mod struct_tools;
+mod surface_save;
 mod synth_win;
 mod testdata_win;
 mod theme;
@@ -739,6 +740,8 @@ pub struct ViewerApp {
     /// window opens.
     export_plan: Option<export::ExportPlan>,
     export_job: Option<Job<anyhow::Result<export::ExportSummary>>>,
+    /// *Save ▸ Structures as surfaces*: the files written (`surface_save.rs`).
+    surface_job: Option<Job<anyhow::Result<Vec<PathBuf>>>>,
     /// *Save to the PACS*: its window, the lookup of what the PACS holds,
     /// and the save running.
     pacs_save: Option<pacs_save::PacsSave>,
@@ -1350,6 +1353,7 @@ impl ViewerApp {
             export_dir: String::new(),
             export_plan: None,
             export_job: None,
+            surface_job: None,
             pacs_save: None,
             pacs_save_lookup_job: None,
             pacs_save_job: None,
