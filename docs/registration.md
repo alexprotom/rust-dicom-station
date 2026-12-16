@@ -222,8 +222,9 @@ are there as after any other run; nothing is switched on by itself. To draw
 the field:
 
 - in the phase table, the **Vector field** column: **👁 show** draws that
-  phase's field on the views and in 3D (the phase is put on display first if
-  it is not); **👁 on the views** hides it again;
+  phase's field on the views, and in the 3D pane where its **Field** is on
+  (the phase is put on display first if it is not); **👁 on the views**
+  hides it again;
 - or, in *Structure propagation*, the **Deformation field** row under *Last
   run*: one **👁** button per phase, with **deformation only** beside it;
 - or **Show the deformation field** under the result's *Vector field*.
@@ -433,10 +434,13 @@ MPR views of the fixed workspace and, optionally, in the 3D pane:
   point by the same hundreds of millimetres, and a field drawn whole shows
   that jump and hides the deformation.
 
-In the **3D pane**, *Workspace B through the registration* meshes the other
-workspace's structures and maps every vertex through the recovered transform,
-so both anatomies stand in one frame of reference with independent
-opacities. The field can be overlaid as 3-D arrows in the same scene.
+In the **3D pane** of either image, a line under the pane's toggles holds
+**B mapped** (B being the other workspace's letter): on, it meshes that workspace's structures
+and maps every vertex through the recovered transform, so both anatomies
+stand in one frame of reference, with a slider for their own opacity beside
+it. Where the pane shows the fixed image, **Field** on the same line
+overlays the field as 3-D arrows in the scene, coloured by magnitude; it is
+the pane's own switch, apart from the views' *Show the deformation field*.
 
 ## DICOM interchange
 

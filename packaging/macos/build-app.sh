@@ -151,6 +151,11 @@ cp "$built/$pacs_name" "$app/Contents/MacOS/$pacs_name"
 chmod +x "$app/Contents/MacOS/$exe_name" "$app/Contents/MacOS/$mcp_name" \
     "$app/Contents/MacOS/$pacs_name"
 cp "$icns" "$app/Contents/Resources/$icon_stem.icns"
+# The licence, and the licences of the crates linked in when the release
+# made them (packaging/notices/; absent from a local build).
+for f in LICENSE.txt THIRD-PARTY-NOTICES.txt; do
+    if [ -f "$root/$f" ]; then cp "$root/$f" "$app/Contents/Resources/$f"; fi
+done
 
 sed -e "s/@VERSION@/$version/g" -e "s/@MIN_MACOS@/$min_macos/g" \
     "$here/Info.plist.in" > "$app/Contents/Info.plist"

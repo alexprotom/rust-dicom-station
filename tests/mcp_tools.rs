@@ -70,6 +70,7 @@ fn every_tool_has_a_schema_and_a_description() {
         "analyse_motion",
         "compute_dvh",
         "export",
+        "export_surfaces",
         "anonymize",
         "list_workflows",
         "run_workflow",
@@ -365,6 +366,29 @@ fn the_heart_sequence_runs_on_the_phantom() {
         json!({"dataset": "ds1", "format": "seg", "include_images": true, "folder": "planning"}),
     );
     assert!(ex["files"].as_u64().unwrap() > 120, "{ex}");
+    // The structures as surfaces: an STL per structure asked for (matched
+    // in any case, the file named as the structure is), then the first
+    // set whole as one OpenUSD layer; a format there is not, refused.
+    let su = call(
+        c,
+        "export_surfaces",
+        json!({"dataset": "ds1", "structures": ["target", "CORD"], "folder": "surfaces"}),
+    );
+    assert_eq!(su["files"], json!(["TARGET.stl", "CORD.stl"]), "{su}");
+    assert_eq!(su["format"], "stl");
+    let usd = call(
+        c,
+        "export_surfaces",
+        json!({"dataset": "ds1", "format": "usd"}),
+    );
+    assert_eq!(usd["files"], json!(["structures.usda"]), "{usd}");
+    assert!(usd["structures"].as_array().unwrap().len() >= 3, "{usd}");
+    let e = fail(
+        c,
+        "export_surfaces",
+        json!({"dataset": "ds1", "format": "ply"}),
+    );
+    assert!(e.contains("stl, obj or usd"), "{e}");
     let real_out = dir.join("out");
     let session_dir = std::fs::read_dir(&real_out)
         .unwrap()

@@ -2,18 +2,21 @@
 
 ## Versioning
 
-The application version is defined in the root `Cargo.toml`:
+The application version is defined once, for the whole workspace, in the
+root `Cargo.toml`:
 
 ```toml
-[package]
-name = "rust-dicom-station"
-version = "0.1.0"
+[workspace.package]
+version = "0.12.16"
 ```
 
-GitHub Actions uses this value to create the GitHub Release tag:
+The root package and the domain crate take it with `version.workspace =
+true`. It has to stay the first `version = "..."` line of the file: the
+workflows and the packaging scripts read it with `sed` as the first such
+line. GitHub Actions uses this value to create the GitHub Release tag:
 
 ```text
-Cargo.toml version 0.1.0 -> Git tag v0.1.0
+Cargo.toml version 0.12.16 -> Git tag v0.12.16
 ```
 
 The version is **not incremented automatically**. It must be updated manually before merging a release into `main`.
@@ -65,6 +68,7 @@ The workflow:
 
 1. Reads the version from `Cargo.toml`.
 2. Checks that the version has not already been released.
+   Beside the builds, writes `THIRD-PARTY-NOTICES.txt`, the licence of every crate the packages link with its full text, by cargo-about from `Cargo.lock` (job `notices`, `packaging/notices/`); every package job below copies it in, and a crate under a licence not accepted in `packaging/notices/about.toml` stops the release here.
 3. Builds the Windows installer and the winget manifests for it.
 4. Builds the Linux AppImage (`packaging/linux/appimage/build-appimage.sh`).
 5. Builds the two macOS disk images, signed and notarised when the `MACOS_*` secrets are set (see [macOS](#macos)).
@@ -90,6 +94,7 @@ rust-dicom-station-X.Y.Z-ios.ipa
 rust-dicom-station-X.Y.Z-winget-manifests.zip
 rust-dicom-station.rb
 SHA256SUMS
+THIRD-PARTY-NOTICES.txt
 ```
 
 Models are not included in the release artifacts. They are downloaded by the application when required and stored in the configured models directory.
@@ -150,7 +155,7 @@ From then on the `winget` job of the release workflow submits the manifests zip 
 
 ## Snap Store
 
-The snap is `rust-dicom-station` ([docs/snap.md](snap.md)). The `snap` job of the release workflow runs [snap.yml](../.github/workflows/snap.yml), which builds it, installs it on the runner, starts both commands, and releases it to the `stable` channel, or to the channel named by the repository variable `SNAP_CHANNEL`. The GitHub Release does not wait for it, and the snap is not one of the release's files: users get it from the store.
+The snap is `rust-dicom-station` ([docs/snap.md](snap.md)). The `snap` job of the release workflow runs [snap.yml](../.github/workflows/snap.yml), which builds it, installs it on the runner, starts its three commands, and releases it to the `stable` channel, or to the channel named by the repository variable `SNAP_CHANNEL`. The GitHub Release does not wait for it, and the snap is not one of the release's files: users get it from the store.
 
 ```text
 sudo snap install rust-dicom-station
@@ -167,14 +172,14 @@ newer**: `rust-dicom-station-X.Y.Z-macos-arm64.dmg` and
 the release workflow; the GitHub Release waits for them like for the
 Windows and Linux builds.
 
-The images are built **twice**: once on the pull request that merges
-`develop` into `main` - the release candidate - and once for real when that
-merge lands. The first run publishes nothing; it exists because GitHub only
-offers *Run workflow* for a file already on the default branch, so without
-it a change to the packaging would first execute during the release itself,
-and a mistake there would fail the release instead of a check. Watch the
-release-candidate run before merging: what it builds is byte-for-byte what
-the release will build.
+Pull requests do not build the images: the `macos` job of
+[ci.yml](../.github/workflows/ci.yml) checks the code on macOS on every pull
+request (clippy, the tests, the Intel cross-compilation, the iOS check) on a
+single runner, because macOS arm64 runners are scarce and each job that asks
+for one is a chance for a run to fail without checking anything. To try a
+change to `packaging/macos/` before a release, run *Actions > macOS > Run
+workflow* on the branch once the workflow is on `main`, or
+`packaging/macos/build-app.sh` on a Mac.
 
 Both are built on an **Apple Silicon** runner, the Intel half
 cross-compiled. GitHub's `macos-15-intel` image is announced to be the last
@@ -231,7 +236,7 @@ The APK is signed with the release key from the four secrets `ANDROID_KEYSTORE_B
 
 ## iOS
 
-The `.ipa` is built by [ios.yml](../.github/workflows/ios.yml), called by the `ios` job of the release workflow; the GitHub Release waits for it like for the other platforms. The same call also starts the app on a simulated iPad and a simulated iPhone and attaches the screenshots to the run, but that part never holds a release up. `CFBundleShortVersionString` is the crate version; `CFBundleVersion`, the build number App Store Connect wants unique and rising, is `major * 10000 + minor * 100 + patch` followed by the minutes since 2024 (`909.1426211`), so a release never has to bump anything by hand.
+The `.ipa` is built by [ios.yml](../.github/workflows/ios.yml), called by the `ios` job of the release workflow; the GitHub Release waits for it like for the other platforms. The app is started on a simulated iPad and a simulated iPhone by the pull request that changes `packaging/ios/`, not by the release. `CFBundleShortVersionString` is the crate version; `CFBundleVersion`, the build number App Store Connect wants unique and rising, is `major * 10000 + minor * 100 + patch` followed by the minutes since 2024 (`909.1426211`), so a release never has to bump anything by hand.
 
 Without secrets the `.ipa` is signed ad hoc and installs through a tool that re-signs it with the user's Apple ID. With `IOS_CERTIFICATE_BASE64`, `IOS_CERTIFICATE_PASSWORD` and `IOS_PROVISIONING_PROFILE_BASE64` it is signed for the devices (ad hoc profile) or the store (App Store profile) the profile covers, and with `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID` and `APP_STORE_CONNECT_KEY_BASE64` as well, an App Store-signed release is uploaded to TestFlight ([docs/ios.md](ios.md#releasing)). A pull request that changes `packaging/ios/` builds the `.ipa` and the simulator run the same way, and *Actions > iOS > Run workflow* does so for any branch once the workflow is on `main`.
 

@@ -335,6 +335,11 @@ registry! {
         "Write a dataset's structures (as SEG or RTSTRUCT), doses, plans and optionally its \
          images as DICOM into the session's output folder. uid_mode keep writes the study's own \
          identifiers; new mints fresh ones."),
+    "export_surfaces" => (output::SurfacesArgs, output::export_surfaces, true,
+        "Write a dataset's structures or segments as surfaces for other programs: stl (binary, \
+         one file per structure), obj (one file, colours in an .mtl) or usd (an OpenUSD .usda \
+         layer, millimetres, Z up). Patient coordinates (DICOM LPS, mm); the STL and OBJ carry \
+         3D Slicer's SPACE=LPS tag. Default: every structure of the first structure set."),
     "export_registration" => (output::ExportRegArgs, output::export_registration, true,
         "Write a registration as a DICOM Deformable Spatial Registration object into the output \
          folder."),

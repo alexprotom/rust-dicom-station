@@ -351,8 +351,8 @@ spreadsheet opens as a table without being asked twice.
 
 **Deformation field.** After a run onto a 4D group - an anchored one
 included - a **Deformation field** row sits under the tables, with one
-**👁** button per phase: it draws that phase's displacement on the views and
-in 3D (putting the phase on display if it is not), and a second click hides
+**👁** button per phase: it draws that phase's displacement on the views, and
+in the 3D pane where its **Field** is on (putting the phase on display if it is not), and a second click hides
 it. **deformation only** leaves out the rigid part, which for an anchored
 run is the jump between the two scanners' coordinates. The transform of the
 phase on display is made the active registration when the run finishes, so

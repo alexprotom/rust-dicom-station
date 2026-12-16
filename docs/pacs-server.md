@@ -65,7 +65,6 @@ The server is the program `rds-pacs`, installed beside the viewer:
 | **macOS disk image** | Always in the bundle: `Rust DICOM Station.app/Contents/MacOS/rds-pacs`. Installed through Homebrew, `rds-pacs` is on the PATH. |
 | **Linux AppImage** | Always inside: `rust-dicom-station.AppImage pacs serve` runs it. A link named `rds-pacs` to the AppImage works too. |
 | **Snap** | The snap's third command, `rust-dicom-station.rds-pacs`. |
-| **Flatpak** | `flatpak run --command=rds-pacs io.github.alexprotom.rust-dicom-station`. |
 | **From source** | `cargo build --release --features pacs-server` writes `target/release/rds-pacs` beside the viewer. |
 
 The PACS window's *⚙ Settings ▶ PACS server* page says whether it is installed.
@@ -416,8 +415,7 @@ standard error.
 | configuration folder | `%LOCALAPPDATA%\RustDICOMStation` | `~/.config/RustDICOMStation` | `~/Library/Application Support/RustDICOMStation` |
 | data folder | `%LOCALAPPDATA%\RustDICOMStation` | `~/.local/share/RustDICOMStation` | `~/Library/Application Support/RustDICOMStation` |
 
-(In a snap both are under `~/snap/rust-dicom-station/common/`, in the
-Flatpak under `~/.var/app/io.github.alexprotom.rust-dicom-station/`.)
+(In a snap both are under `~/snap/rust-dicom-station/common/`.)
 
 ```text
 <configuration folder>/pacs.toml          the server's configuration

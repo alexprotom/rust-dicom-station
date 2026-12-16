@@ -310,7 +310,8 @@ an error instead; CI passes it for every release and nightly.
 ## Releasing
 
 [android.yml](../.github/workflows/android.yml) runs on pull requests
-that touch `src/` or `packaging/android/`, with `cargo ndk check` of the Android
+that touch `src/`, `crates/`, `packaging/android/` or the manifests (`Cargo.toml`,
+`Cargo.lock`, `build.rs`), with `cargo ndk check` of the Android
 crate; *Actions > Android > Run workflow* builds the APK of any branch and
 attaches it to the run (`android-apk`); and the release workflow calls it
 with the version on every push to `main`, then attaches the APK to the

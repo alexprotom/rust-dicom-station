@@ -17,7 +17,7 @@ pub use rds_domain::{
     gfx, gsps, iec, imginfo, livewire, loader, mesh3d, models, morphology, motion, pacs, par,
     pathlen, planar_structs, portal, posture, projection, propagate, registration, render, report,
     rooms, rsp, rt_surface, rtdose, rtplan, rtstruct, sct, segmentation, sessions, settings, setup,
-    simulate, sop, structops, templates, testdata, workflow,
+    simulate, sop, structops, surface_export, templates, testdata, workflow,
 };
 pub use rds_domain::{
     autoseg, medsam2, nn, nninteractive, segresnet, segvol, synth, unet2d, vista3d, zoo,

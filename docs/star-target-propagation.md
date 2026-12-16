@@ -113,7 +113,7 @@ One call does steps 3 to 9:
 
 ```
 propagate_to_group {
-  workspace: "ds1",              // the workspace holding the 4D group
+  dataset: "ds1",              // the dataset holding the 4D group
   group: "1",
   source_dataset: "ds1",       // where the CCT is (omit when the same)
   source_series: 1,            // the CCT series number from describe_dataset

@@ -23,7 +23,7 @@ as the image.
 
 The **⏩ Slice propagation** section of the *Structure auto tools* module
 (*Modules ▶ Structure auto tools*, right panel, F10; the workspace is the
-module's **Workspace A / B** row; the four sections share one layout, see
+module's **Workspace A / B** row; the five sections share one layout, see
 [architecture.md](architecture.md#the-tool-windows-and-the-modules)). The
 box is drawn in the views while the section is unfolded.
 The workflow is the one the MedSAM2 authors' [interactive
@@ -56,6 +56,22 @@ between steps.
 The crosshair is not involved: while the panel is open the left button in
 the drawing view belongs to the box; the other two views navigate as usual.
 
+### Starting from a contour already drawn
+
+**Start from: a drawn contour** takes a structure or segment that is
+already there - contoured by hand, imported with the study, or made by
+another engine - instead of a box. Pick it under **Contour** (the RT
+structures of the active set and the segments with something in them),
+scroll the drawing view to a slice where it is drawn, and *Preview* or
+**▶ Propagate**: its outline on the slice on display is the prompt, the
+mask SAM 2 takes on a conditioning frame (the prompted slice comes back as
+that outline, as in the reference), and the network follows it through the
+range. The result is a new segmentation named after the contour
+(*GTV (propagated)*), so the original is left as it was. A slice where the
+contour has nothing is refused with a message that says so. While a
+contour is the prompt, the box tools step aside and the left button in the
+drawing view is the crosshair's again.
+
 ### Correcting a slice that drifted
 
 Propagation is a chain, and a long one eventually loses its grip - a thin
@@ -74,7 +90,9 @@ does too (it never uses more than one conditioning slice per run).
 
 | Control | What it does |
 |---|---|
-| **⬚ Box / ➕ Include / ➖ Exclude** | what a left-drag or click in the drawing view does |
+| **Start from** | *a box* (drawn in the view) or *a drawn contour* (a structure or segment already there, read on the slice on display) |
+| **⬚ Box / ➕ Include / ➖ Exclude** | what a left-drag or click in the drawing view does (with a box) |
+| **Contour** | the structure or segment to start from (with a drawn contour) |
 | **Preview this slice**, *automatically* | segment the prompted slice, on demand or after every change |
 | **from / to**, *this slice*, *Whole study* | the slice range to propagate through |
 | **Add to what is already there** | union this run with the current result instead of replacing it |
@@ -102,7 +120,7 @@ pays for loading.
 cargo run --release --example medsam2_cli -- <DICOM_DIR> \
     [--models DIR] [--variant latest|ct-lesion|mri-liver|flare25-recist|2411|eff-tiny|eff-small] \
     [--device auto|gpu|cpu] [--slice N] [--box r0,c0,r1,c1] [--point r,c] \
-    [--window LO,HI] [--preset Abdomen] [--range FIRST,LAST] \
+    [--mask STRUCTURE|FILE] [--window LO,HI] [--preset Abdomen] [--range FIRST,LAST] \
     [--max-slices N] [--all-slices] [--forward-only] [--threshold F] \
     [--no-cleanup] [--out mask.raw]
 ```
@@ -113,6 +131,12 @@ by default.
 Coordinates are in the *prepared* stack - axial slices in reading order,
 the acquisition order for an ordinary head-first-supine CT. `--out` writes
 one byte per voxel on the original volume's grid.
+
+`--mask` starts from a contour already drawn instead of a box: a structure
+of the folder's structure set by name (any case), or a file of one byte per
+voxel on the volume's grid, as `--out` writes one - so one run can start
+where another ended. It is read on `--slice N`, or without one on the slice
+where it covers the most.
 
 `examples/medsam2_probe` fetches a checkpoint, checks it against the layout
 the port expects and prints the tensor inventory.

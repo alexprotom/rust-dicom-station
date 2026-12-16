@@ -2268,3 +2268,212 @@ fn structure_details_read_a_proton_ct_s_structures_in_rsp() {
     );
     assert!(!ui.has(&Target::containing("Grey (min").role("label")));
 }
+
+/// The 3D pane carries what a registration adds to a scene: the other
+/// workspace's structures mapped through it (with their own opacity) and
+/// the deformation field, on a line under the pane's toggles; and the
+/// isodose shells, while they are on, have an opacity of their own.
+#[test]
+fn the_3d_pane_offers_the_registered_workspace_the_field_and_the_shells() {
+    let _turn = turn();
+    use rust_dicom_station::gen_test_data::{self, GenParams};
+    use rust_dicom_station::progress::Progress;
+    // Two studies of the phantom, each with its structures and dose, the
+    // second moved 4 mm to the side.
+    static FOLDERS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+    let (a, b) = FOLDERS
+        .get_or_init(|| {
+            let dir = common::target_dir("ui-test-reg");
+            let _ = std::fs::remove_dir_all(&dir);
+            let write = |name: &str, shift_x: f64| {
+                let out = dir.join(name);
+                let params = GenParams {
+                    shift_x,
+                    extras: false,
+                    ..GenParams::default()
+                };
+                gen_test_data::generate(&out, &params, &Progress::default())
+                    .expect("phantom generated");
+                out
+            };
+            (write("a", 0.0), write("b", 4.0))
+        })
+        .clone();
+    let mut ui = Ui::open(Opts {
+        datasets: [Some(a), Some(b)],
+        ..Opts::default()
+    });
+    assert!(ui.settle(SETTLE), "the two studies did not load");
+    let out = common::target_dir("ui-test-out");
+    let run = |ui: &mut Ui, step: &str| {
+        ui.run_step(&serde_json::from_str(step).unwrap(), &out)
+            .unwrap_or_else(|e| panic!("{step}: {e:#}\n{}", ui.tree_text()));
+    };
+    // The scene of A, before any registration: no registration line.
+    run(&mut ui, r#"{"click": {"label": "3D A", "role": "button"}}"#);
+    // The pane bars come folded on a first start; one switch unfolds all.
+    run(
+        &mut ui,
+        r#"{"click": {"label": "Show the pane buttons", "nth": 0}}"#,
+    );
+    assert!(ui.has_label("Structures"), "{}", ui.tree_text());
+    assert!(!ui.has_label("Field"), "{}", ui.tree_text());
+    assert!(!ui.has_label("B mapped"), "{}", ui.tree_text());
+    // The shells' opacity comes and goes with the shells.
+    assert!(!ui.has_label("Shells"));
+    run(&mut ui, r#"{"click": {"label": "Isodose"}}"#);
+    assert!(ui.has_label("Shells"), "{}", ui.tree_text());
+    run(&mut ui, r#"{"click": {"label": "Isodose"}}"#);
+    assert!(!ui.has_label("Shells"));
+
+    // A rigid registration of B onto A.
+    for step in [
+        r#"{"click": {"label": "Modules", "role": "button"}}"#,
+        r#"{"click": {"label": "Image registration", "role": "checkbox"}}"#,
+        r#"{"key": "Escape"}"#,
+    ] {
+        run(&mut ui, step);
+    }
+    let arrow = Target::label("Unfold Image registration");
+    if ui.has(&arrow) {
+        ui.invoke(&arrow).unwrap();
+    } else {
+        ui.invoke(&Target::label("Image registration").role("button"))
+            .unwrap();
+    }
+    ui.settle(SETTLE);
+    ui.click(&Target::label("▶ Register").role("button"))
+        .unwrap_or_else(|e| panic!("{e:#}\n{}", ui.tree_text()));
+    assert!(ui.settle(SETTLE), "the registration did not land");
+
+    // A shows the fixed image: B through the registration, and the field.
+    let mapped = Target::label("B mapped");
+    let field = Target::label("Field");
+    assert!(ui.has(&mapped), "{}", ui.tree_text());
+    assert!(ui.has(&field), "{}", ui.tree_text());
+    assert_eq!(ui.find(&mapped).unwrap().checked, Some(false));
+    ui.click(&mapped).unwrap();
+    assert!(ui.settle(SETTLE), "B's structures were not mapped");
+    assert_eq!(ui.find(&mapped).unwrap().checked, Some(true));
+    assert!(
+        ui.has(&Target::label("Opacity of workspace B's structures")),
+        "{}",
+        ui.tree_text()
+    );
+    ui.click(&field).unwrap();
+    ui.settle(SETTLE);
+    assert_eq!(ui.find(&field).unwrap().checked, Some(true));
+    assert_all_named(&ui, "the 3D pane with a registration");
+}
+
+/// *Slice propagation* starts from a box or from a contour already drawn:
+/// picked from the structures and segments of the workspace, read on the
+/// slice on display, the result named after it; the box tools step aside
+/// while a contour is the prompt.
+#[test]
+fn slice_propagation_starts_from_a_drawn_structure() {
+    let _turn = turn();
+    let mut ui = with_phantom(false);
+    let out = common::target_dir("ui-test-out");
+    for step in [
+        r#"{"click": {"label": "Modules", "role": "button"}}"#,
+        r#"{"click": {"label": "Structure auto tools", "role": "checkbox"}}"#,
+        r#"{"key": "Escape"}"#,
+    ] {
+        ui.run_step(&serde_json::from_str(step).unwrap(), &out)
+            .unwrap_or_else(|e| panic!("{step}: {e:#}\n{}", ui.tree_text()));
+    }
+    let arrow = Target::label("Unfold Structure auto tools");
+    if ui.has(&arrow) {
+        ui.invoke(&arrow).unwrap();
+    } else {
+        ui.invoke(&Target::label("Structure auto tools").role("button"))
+            .unwrap();
+    }
+    ui.settle(SETTLE);
+    ui.invoke(&Target::label("⏩ Slice propagation").role("button"))
+        .unwrap_or_else(|e| panic!("{e:#}\n{}", ui.tree_text()));
+    ui.settle(SETTLE);
+    // A box by default: its tools, and nothing to run yet.
+    assert!(ui.has_label("No box yet."), "{}", ui.tree_text());
+    assert!(ui.has(&Target::label("⬚ Box")));
+    let propagate = Target::label("▶ Propagate").role("button");
+    assert!(ui.find(&propagate).unwrap().disabled);
+    // No automatic preview: picking a contour would run the network, and
+    // its first run downloads the weights.
+    let auto = Target::label("automatically").role("checkbox");
+    if ui.find(&auto).unwrap().checked == Some(true) {
+        ui.click(&auto).unwrap();
+        ui.settle(SETTLE);
+    }
+    assert_eq!(ui.find(&auto).unwrap().checked, Some(false));
+
+    ui.click(&Target::label("a drawn contour")).unwrap();
+    ui.settle(SETTLE);
+    assert!(!ui.has(&Target::label("⬚ Box")), "the box tools stay out");
+    assert!(ui.has_label("Nothing picked yet."), "{}", ui.tree_text());
+    assert!(ui.find(&propagate).unwrap().disabled);
+    // The phantom's structures are offered; TARGET is picked.
+    ui.click(&Target::label("pick one")).unwrap();
+    ui.settle(SETTLE);
+    for roi in ["BODY", "TARGET", "CORD"] {
+        assert!(
+            ui.has_label(roi),
+            "{roi} is not offered:\n{}",
+            ui.tree_text()
+        );
+    }
+    // `invoke` rather than a click: the row may lie under the list's edge.
+    ui.invoke(&Target::label("TARGET").role("button"))
+        .unwrap_or_else(|e| panic!("{e:#}\n{}", ui.tree_text()));
+    ui.settle(SETTLE);
+    ui.key("Escape").unwrap();
+    ui.settle(SETTLE);
+    assert!(
+        ui.has(&Target::containing(
+            "is the prompt; scroll to another slice"
+        )),
+        "{}",
+        ui.tree_text()
+    );
+    assert!(!ui.find(&propagate).unwrap().disabled);
+    assert!(
+        ui.has(&Target::containing("TARGET (propagated)")),
+        "the result is not named after its source:\n{}",
+        ui.tree_text()
+    );
+    assert_all_named(&ui, "slice propagation from a drawn contour");
+}
+
+/// *Save ▸ Structures as surfaces* offers the three formats for the
+/// structures on show (the phantom's three), and nothing to pick a 4D
+/// group with: only the reference phase of the phantom has a structure set.
+#[test]
+fn the_save_menu_writes_structures_as_surfaces() {
+    let _turn = turn();
+    let mut ui = with_phantom(false);
+    ui.click(&Target::label("Save").role("button")).unwrap();
+    ui.settle(SETTLE);
+    let entry = Target::containing("Structures as surfaces").role("button");
+    assert!(ui.has(&entry), "not in the Save menu:\n{}", ui.tree_text());
+    ui.click(&entry).unwrap();
+    ui.settle(SETTLE);
+    for format in [
+        "STL, one file per structure",
+        "OBJ with colours",
+        "OpenUSD (.usda)",
+    ] {
+        assert!(
+            ui.has(&Target::label(format).role("button")),
+            "{format} is not offered:\n{}",
+            ui.tree_text()
+        );
+    }
+    assert!(
+        ui.has(&Target::containing("3 structure(s)")),
+        "{}",
+        ui.tree_text()
+    );
+    assert!(!ui.has(&Target::containing("animated")));
+    assert_all_named(&ui, "the surfaces menu");
+}

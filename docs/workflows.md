@@ -406,6 +406,7 @@ crates/rds-domain/src/workflow/graph/
   nodes/setup.rs the 2D/3D registration and positioned copy steps
   nodes/planar.rs the 2D/2D registration and projection steps
   nodes/posture.rs the posture model, predict posture and posture sample steps
+  nodes/synth.rs the synthetic CT and evaluate synthetic CT steps
   store.rs     the user folder, load / save, the recent list, the shipped examples
   examples/    the example workflows, compiled in
 src/app/

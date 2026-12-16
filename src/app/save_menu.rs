@@ -38,6 +38,13 @@ pub(super) enum SaveRequest {
     PlanarSet { slot: usize, idx: usize },
     /// *Save image* on one pane.
     Pane { slot: usize, kind: PaneKind },
+    /// The structures on show as surfaces (`surface_save.rs`); `phases`:
+    /// every phase of the 4D group as one animated OpenUSD layer.
+    Surfaces {
+        slot: usize,
+        format: crate::surface_export::Format,
+        phases: bool,
+    },
 }
 
 const DICOM: pick::Filter = pick::Filter {
@@ -173,6 +180,10 @@ impl ViewerApp {
                 }
             });
         });
+        // The structures as surfaces, for other programs.
+        if let Some(r) = self.surfaces_menu(ui, &loaded) {
+            req = Some(r);
+        }
         // The 2D contours, when there are any.
         let sets: Vec<(usize, usize, String)> = loaded
             .iter()
@@ -251,6 +262,11 @@ impl ViewerApp {
             SaveRequest::PlanarBurned { slot, idx } => self.save_planar_drawn(slot, idx, false),
             SaveRequest::PlanarPng { slot, idx } => self.save_planar_drawn(slot, idx, true),
             SaveRequest::PlanarSet { slot, idx } => self.save_planar_set(slot, idx),
+            SaveRequest::Surfaces {
+                slot,
+                format,
+                phases,
+            } => self.save_surfaces(slot, format, phases),
             SaveRequest::Pane { slot, kind } => {
                 self.save_img = Some(snapshot::SaveImgDialog {
                     what: snapshot::ImgWhat::Pane(slot, kind),
