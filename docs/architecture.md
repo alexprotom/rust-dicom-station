@@ -1104,8 +1104,6 @@ packaging/         everything that turns the viewer into an installable package,
   linux/
     appimage/      AppRun, the desktop entry and build-appimage.sh; run by
                    the release workflow
-    flatpak/       the Flathub manifest, cargo-sources.json, desktop entry
-                   and metainfo (docs/flatpak.md)
     snap/          snapcraft.yaml and the desktop entry (docs/snap.md);
                    copied to <repo>/snap at build time, where snapcraft
                    looks for it

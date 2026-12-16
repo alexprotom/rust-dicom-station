@@ -132,10 +132,10 @@ The result is `packaging/macos/out/rust-dicom-station-<version>-macos-<arch>.dmg
 [packaging/macos/README.md](../packaging/macos/README.md) covers the options, what goes into
 the bundle and why.
 
-The workflow builds the images on every pull request into `main` as well as
-during the release, so the packaging is exercised by a check rather than
-first run while a release is being published; a pull request into any other
-branch only cross-compiles the Intel target, which is the cheap half.
+The workflow builds the images during the release and on *Actions > macOS >
+Run workflow*. Pull requests do not run it: the `macos` job of
+[ci.yml](../.github/workflows/ci.yml) checks the code on macOS, the Intel
+cross-compilation included, on one runner.
 
 An Apple Silicon Mac builds both architectures; an Intel Mac builds only its
 own. This is why the release builds both on an Apple Silicon runner and

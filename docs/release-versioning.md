@@ -167,14 +167,14 @@ newer**: `rust-dicom-station-X.Y.Z-macos-arm64.dmg` and
 the release workflow; the GitHub Release waits for them like for the
 Windows and Linux builds.
 
-The images are built **twice**: once on the pull request that merges
-`develop` into `main` - the release candidate - and once for real when that
-merge lands. The first run publishes nothing; it exists because GitHub only
-offers *Run workflow* for a file already on the default branch, so without
-it a change to the packaging would first execute during the release itself,
-and a mistake there would fail the release instead of a check. Watch the
-release-candidate run before merging: what it builds is byte-for-byte what
-the release will build.
+Pull requests do not build the images: the `macos` job of
+[ci.yml](../.github/workflows/ci.yml) checks the code on macOS on every pull
+request (clippy, the tests, the Intel cross-compilation, the iOS check) on a
+single runner, because macOS arm64 runners are scarce and each job that asks
+for one is a chance for a run to fail without checking anything. To try a
+change to `packaging/macos/` before a release, run *Actions > macOS > Run
+workflow* on the branch once the workflow is on `main`, or
+`packaging/macos/build-app.sh` on a Mac.
 
 Both are built on an **Apple Silicon** runner, the Intel half
 cross-compiled. GitHub's `macos-15-intel` image is announced to be the last
@@ -231,7 +231,7 @@ The APK is signed with the release key from the four secrets `ANDROID_KEYSTORE_B
 
 ## iOS
 
-The `.ipa` is built by [ios.yml](../.github/workflows/ios.yml), called by the `ios` job of the release workflow; the GitHub Release waits for it like for the other platforms. The same call also starts the app on a simulated iPad and a simulated iPhone and attaches the screenshots to the run, but that part never holds a release up. `CFBundleShortVersionString` is the crate version; `CFBundleVersion`, the build number App Store Connect wants unique and rising, is `major * 10000 + minor * 100 + patch` followed by the minutes since 2024 (`909.1426211`), so a release never has to bump anything by hand.
+The `.ipa` is built by [ios.yml](../.github/workflows/ios.yml), called by the `ios` job of the release workflow; the GitHub Release waits for it like for the other platforms. The app is started on a simulated iPad and a simulated iPhone by the pull request that changes `packaging/ios/`, not by the release. `CFBundleShortVersionString` is the crate version; `CFBundleVersion`, the build number App Store Connect wants unique and rising, is `major * 10000 + minor * 100 + patch` followed by the minutes since 2024 (`909.1426211`), so a release never has to bump anything by hand.
 
 Without secrets the `.ipa` is signed ad hoc and installs through a tool that re-signs it with the user's Apple ID. With `IOS_CERTIFICATE_BASE64`, `IOS_CERTIFICATE_PASSWORD` and `IOS_PROVISIONING_PROFILE_BASE64` it is signed for the devices (ad hoc profile) or the store (App Store profile) the profile covers, and with `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID` and `APP_STORE_CONNECT_KEY_BASE64` as well, an App Store-signed release is uploaded to TestFlight ([docs/ios.md](ios.md#releasing)). A pull request that changes `packaging/ios/` builds the `.ipa` and the simulator run the same way, and *Actions > iOS > Run workflow* does so for any branch once the workflow is on `main`.
 

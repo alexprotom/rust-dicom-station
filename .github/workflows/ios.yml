@@ -4,24 +4,20 @@ name: iOS
 # bundle, handed out as an .ipa that installs on iPads and iPhones
 # (packaging/ios/build-ipa.sh, docs/ios.md).
 #
-# Four jobs, three ways in:
-#   * check - every pull request that touches the viewer's sources or
-#     packaging/ios/: rustfmt and clippy of the iOS crate for
-#     aarch64-apple-ios (which compiles the whole viewer for iOS - the
-#     cross-compilation proof) and the crate's own unit tests on the host.
-#     A job of its own rather than a step of ci.yml because it is another
-#     dependency graph, and one graph per job is what keeps CI fast.
-#   * ipa and simulator - a pull request that changes packaging/ios/ or this
-#     workflow, Actions > iOS > Run workflow, and the release workflow,
-#     which calls this one on every push to main with the release's
-#     version. `ipa` builds, signs (see below) and inspects the device
-#     package and attaches it to the run as `ios-ipa`; `simulator` builds
-#     the same app for the simulator, starts it on a simulated iPad and a
-#     simulated iPhone, and attaches the screenshots and the program's logs
-#     as `ios-simulator`.
-#     A pull request that changes the packaging therefore builds the app
-#     itself, which matters because *Run workflow* only exists for a
-#     workflow that is already on the default branch.
+# Two jobs, three ways in: a pull request that changes packaging/ios/ or
+# this workflow, Actions > iOS > Run workflow, and the release workflow,
+# which calls this one on every push to main with the release's version.
+#   * ipa - builds, signs (see below) and inspects the device package and
+#     attaches it to the run as `ios-ipa`; the release attaches it to the
+#     GitHub Release.
+#   * simulator - (not for a release) builds the same app for the
+#     simulator, starts it on a simulated iPad and a simulated iPhone, and
+#     attaches the screenshots and the program's logs as `ios-simulator`.
+# A pull request that changes the packaging therefore builds the app
+# itself, which matters because *Run workflow* only exists for a workflow
+# that is already on the default branch. Whether the viewer still compiles
+# for iOS at all (rustfmt, clippy for aarch64-apple-ios, the crate's host
+# tests) is a step of the `macos` job of ci.yml, on every pull request.
 #
 # Signing. iOS runs nothing that no Apple certificate has signed, so what
 # the .ipa is good for depends on the secrets:
@@ -57,12 +53,6 @@ on:
       - develop
       - main
     paths:
-      - "src/**"
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "build.rs"
-      - "assets/**"
       - "packaging/ios/**"
       - ".github/workflows/ios.yml"
   workflow_dispatch:
@@ -101,91 +91,10 @@ env:
 
 jobs:
   # ==========================================================================
-  # Cross-compilation check
-  # ==========================================================================
-  check:
-    name: clippy (aarch64-apple-ios)
-    # Also when the release calls this workflow (a version is passed): that
-    # run is on `main`, and `main` is the one place a cache can be saved
-    # that every pull request can restore - a PR's own cache is visible to
-    # that PR alone, so each new PR used to start this check cold.
-    if: github.event_name == 'pull_request' || inputs.version != ''
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-          components: clippy, rustfmt
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: packaging/ios
-          key: aarch64-apple-ios
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # The root `cargo fmt --all` does not reach this crate: it is a
-      # workspace of its own.
-      - name: rustfmt
-        working-directory: packaging/ios
-        run: cargo fmt --check
-
-      - name: clippy for iOS
-        working-directory: packaging/ios
-        run: cargo clippy --target aarch64-apple-ios -- -D warnings
-
-      # On the host the crate is only its stub `main` and the safe-area
-      # arithmetic, so this takes seconds and builds no viewer.
-      - name: unit tests (host)
-        working-directory: packaging/ios
-        run: cargo test
-
-  # ==========================================================================
-  # Does this pull request change the package itself?
-  # ==========================================================================
-  scope:
-    name: package changed?
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    outputs:
-      package: ${{ steps.diff.outputs.package }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
-      - name: Compare with the base branch
-        id: diff
-        shell: bash
-        env:
-          BASE: ${{ github.base_ref }}
-        run: |
-          set -euo pipefail
-          # The list first, then grep: piped into `grep -q`, git can die of
-          # SIGPIPE after the match and pipefail would read that as "no".
-          changed="$(git diff --name-only "origin/$BASE...HEAD")"
-          if grep -qE '^(packaging/ios/|\.github/workflows/ios\.yml$)' <<< "$changed"; then
-            echo "package=true" >> "$GITHUB_OUTPUT"
-            echo "packaging/ios or ios.yml changed - building the app"
-          else
-            echo "package=false" >> "$GITHUB_OUTPUT"
-            echo "only the viewer changed - the check job covers it"
-          fi
-
-  # ==========================================================================
   # The .ipa
   # ==========================================================================
-  # `github.event_name` is the caller's event when this workflow is called,
-  # so the release is recognised by the version it passes.
   ipa:
     name: iOS .ipa
-    needs: scope
-    if: >-
-      !cancelled() && (
-        github.event_name == 'workflow_dispatch' ||
-        inputs.version != '' ||
-        needs.scope.outputs.package == 'true')
     runs-on: macos-26
 
     # Job-level, because a step's `if:` can read `env` but not `secrets`.
@@ -415,19 +324,14 @@ jobs:
   # (landscape, fitted by src/fit.rs). The screenshots are attached to the
   # run.
   #
-  # For a release it does not hold the release up (continue-on-error): the
-  # .ipa is what ships, and a simulator that fails to boot is the runner's
-  # problem, not the program's. For a pull request and *Run workflow* it is
-  # a gate.
+  # Not for a release (a version is passed): the .ipa is what ships, the
+  # packaging it runs was shown to work by the pull request that last
+  # changed it, and one macOS runner fewer is one chance fewer for the
+  # release to wait on a runner that never comes. For a pull request and
+  # *Run workflow* it is a gate.
   simulator:
     name: iPad and iPhone simulators
-    needs: scope
-    if: >-
-      !cancelled() && (
-        github.event_name == 'workflow_dispatch' ||
-        inputs.version != '' ||
-        needs.scope.outputs.package == 'true')
-    continue-on-error: ${{ inputs.version != '' }}
+    if: inputs.version == ''
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v5

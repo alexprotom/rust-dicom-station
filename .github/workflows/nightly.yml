@@ -141,7 +141,10 @@ jobs:
 
       - name: Install Linux GUI build dependencies
         run: |
-          sudo apt-get update
+          # A third-party repository of the runner image (packages.microsoft.com
+          # answered 403 on 2026-12-15) must not stop the job: the install below
+          # needs only the Ubuntu archive, and fails by itself if that is missing.
+          sudo apt-get update || echo "::warning::apt-get update could not read every repository; installing from the lists it did read"
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev libx11-dev \
             libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev

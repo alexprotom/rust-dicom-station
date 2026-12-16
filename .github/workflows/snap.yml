@@ -135,7 +135,10 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          sudo apt-get update
+          # A third-party repository of the runner image (packages.microsoft.com
+          # answered 403 on 2026-12-15) must not stop the job: the install below
+          # needs only the Ubuntu archive, and fails by itself if that is missing.
+          sudo apt-get update || echo "::warning::apt-get update could not read every repository; installing from the lists it did read"
           sudo apt-get install -y --no-install-recommends xvfb xauth
           # `shell: bash` runs the step with errexit, and the command here is
           # one that has to fail: `timeout` kills the viewer and exits 124,

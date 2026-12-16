@@ -45,10 +45,6 @@ sequence.
 
      Installed through Homebrew, plain `rds-mcp` works too: the cask links
      that same file into the prefix ([macos.md](macos.md#the-mcp-server)).
-   * **Flatpak** - the server is a second command of the same application:
-     `flatpak run --command=rds-mcp io.github.alexprotom.rust-dicom-station`
-     ([flatpak.md](flatpak.md#the-mcp-server-in-a-flatpak)). Its roots must
-     be paths the sandbox can see.
    * **Snap** - the server is the snap's second command,
      `/snap/bin/rust-dicom-station.rds-mcp`; that path is what the client
      runs ([snap.md](snap.md#the-mcp-server-in-a-snap)). Its roots must be
@@ -61,9 +57,8 @@ sequence.
 2. Write the configuration, `mcp.toml`, in the station's configuration folder
    (`%LOCALAPPDATA%\RustDICOMStation` on Windows, `~/.config/RustDICOMStation`
    on Linux, `~/Library/Application Support/RustDICOMStation` on macOS,
-   `~/snap/rust-dicom-station/common/config` in the snap,
-   `~/.var/app/io.github.alexprotom.rust-dicom-station/config/RustDICOMStation`
-   in the Flatpak; the menu shows the exact path). Without it no workspace can be opened:
+   `~/snap/rust-dicom-station/common/config` in the snap; the menu shows the
+   exact path). Without it no workspace can be opened:
 
    ```toml
    roots = ["D:/studies/anonymized"]      # folders that may be read

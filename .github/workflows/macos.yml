@@ -3,15 +3,16 @@ name: macOS
 # The macOS packages: the viewer and the MCP server in a .app bundle, one
 # disk image per architecture (packaging/macos/build-app.sh, docs/macos.md).
 #
-# Three ways in, like the Android workflow:
-#   * a pull request that touches the sources or packaging/macos/: a cross-compilation
-#     check of the Intel target. The Apple Silicon build is already covered
-#     by the macOS entry of ci.yml's test matrix, which runs natively; what
-#     nothing else sees is whether the *other* architecture still links.
+# Two ways in:
 #   * Actions > macOS > Run workflow: both disk images of any branch,
 #     attached to the run.
 #   * the release workflow calls it on every push to main with the release's
 #     version; the two images it returns are attached to the GitHub Release.
+#
+# Pull requests do not run it: the `macos` job of ci.yml checks the code on
+# macOS, the Intel cross-compilation included, on one runner (macOS arm64
+# runners are scarce, and every job that asks for one is a chance for a run
+# to fail without having checked anything).
 #
 # Everything runs on an Apple Silicon runner and the Intel half is
 # cross-compiled. GitHub's last x86_64 macOS image (macos-15-intel) is
@@ -29,23 +30,6 @@ name: macOS
 # right-click > Open (docs/macos.md).
 
 on:
-  # Pull requests only, for the same reason as ci.yml: the merge ref is what
-  # lands, and branch protection sees to it that nothing lands unchecked.
-  # Into develop and main only - not into `nightly`, which gets nightly.yml's
-  # lighter checks (see ci.yml).
-  pull_request:
-    branches:
-      - develop
-      - main
-    paths:
-      - "src/**"
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "build.rs"
-      - "assets/**"
-      - "packaging/macos/**"
-      - ".github/workflows/macos.yml"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -63,7 +47,7 @@ permissions:
 # and the third to arrive cancels the one waiting.
 concurrency:
   group: ${{ github.workflow }}-macos-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -77,50 +61,13 @@ env:
 
 jobs:
   # ==========================================================================
-  # Cross-compilation check
-  # ==========================================================================
-  # Only the Intel target: the Apple Silicon one is built and tested by
-  # ci.yml on every pull request. A `check`, not a `build` - what can break
-  # here is a dependency that does not compile for x86_64-apple-darwin, and
-  # that is visible without linking or optimising.
-  check:
-    name: check (x86_64-apple-darwin)
-    # Also when the release calls this workflow (a version is passed): that
-    # run is on `main`, and `main` is the one place a cache can be saved
-    # that every pull request can restore - a PR's own cache is visible to
-    # that PR alone, so each new PR used to start this check cold.
-    if: github.event_name == 'pull_request' || inputs.version != ''
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-apple-darwin
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: x86_64-apple-darwin
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # The library and both binaries - what the bundle ships. Not
-      # --all-targets: the tests and examples add a great deal of build time
-      # and nothing this job is trying to find out.
-      - name: cargo check (Intel, with the MCP and PACS servers)
-        run: cargo check --features mcp,pacs-server --target x86_64-apple-darwin
-
-  # ==========================================================================
   # The disk images
   # ==========================================================================
-  # `github.event_name` is the caller's event when this workflow is called,
-  # so the release is recognised by the version it passes.
-  #
   # One job per architecture rather than one job building both: they are two
   # dependency graphs and cargo would build them one after the other inside
   # a single job. Two jobs also mean two caches, each holding one graph.
   app:
     name: macOS ${{ matrix.arch }}
-    if: github.event_name == 'workflow_dispatch' || inputs.version != ''
     runs-on: macos-26
     strategy:
       fail-fast: false

@@ -282,21 +282,21 @@ xcrun devicectl device install app --device <UDID> packaging/ios/out/rust-dicom-
 
 ## Releasing
 
-[ios.yml](../.github/workflows/ios.yml) has four jobs:
+Every pull request checks the iOS crate in the `macos` job of
+[ci.yml](../.github/workflows/ci.yml): `cargo fmt --check` and `cargo clippy
+--target aarch64-apple-ios -D warnings` (which compiles the whole viewer for
+iOS), and the crate's host unit tests.
 
-* **check**, on every pull request that touches `src/` or `packaging/ios/`:
-  `cargo fmt --check` and `cargo clippy --target aarch64-apple-ios -D
-  warnings` of the iOS crate (which compiles the whole viewer for iOS), and
-  the crate's host unit tests.
-* **ipa** and **simulator**, on a pull request that changes `packaging/ios/`
-  or the workflow itself (so the pull request that brings the port in builds
-  the app), on *Actions > iOS > Run workflow*, and when the release workflow
-  calls it with the version on every push to `main`. `ipa` builds, signs and
-  inspects the device package and attaches it to the run as `ios-ipa`;
-  `simulator` starts the simulator build on a simulated iPad and a
+[ios.yml](../.github/workflows/ios.yml) has two jobs:
+
+* **ipa**, on a pull request that changes `packaging/ios/` or the workflow
+  itself, on *Actions > iOS > Run workflow*, and when the release workflow
+  calls it with the version on every push to `main`: it builds, signs and
+  inspects the device package and attaches it to the run as `ios-ipa`.
+* **simulator**, on the same pull requests and *Run workflow*, not for a
+  release: it starts the simulator build on a simulated iPad and a
   simulated iPhone and attaches the screenshots and the logs as
-  `ios-simulator`. For a release the simulator job
-  cannot hold the release up; for a pull request it is a gate.
+  `ios-simulator`.
 
 The release attaches the `.ipa` to the GitHub Release beside the other
 platforms' packages, listed in `SHA256SUMS`.

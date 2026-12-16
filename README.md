@@ -22,7 +22,7 @@ directly.
 | Platform | Package | Package manager |
 |---|---|---|
 | Windows x64 | Installer, `rust-dicom-station-<version>-windows-x86_64.exe` | winget, `RDS.RustDICOMStation` |
-| Linux x64 | AppImage, `rust-dicom-station-<version>-x86_64.AppImage` | Snap Store, `rust-dicom-station`; Flathub, `io.github.alexprotom.rust-dicom-station` |
+| Linux x64 | AppImage, `rust-dicom-station-<version>-x86_64.AppImage` | Snap Store, `rust-dicom-station` |
 | macOS 12 and newer | Disk images, `-macos-arm64.dmg` (Apple Silicon) and `-macos-x86_64.dmg` (Intel) | Homebrew cask `rust-dicom-station.rb`, attached to every release |
 | Android 11 and newer, tablets | APK, `rust-dicom-station-<version>-android-arm64.apk` | none (not in Google Play) |
 | iPad and iPhone, iOS / iPadOS 15 and newer | `rust-dicom-station-<version>-ios.ipa` | TestFlight, when a release was uploaded there |
@@ -62,12 +62,6 @@ are in [packaging/windows/installer/README.md](packaging/windows/installer/READM
   Updates arrive by themselves. USB drives and mounted shares under
   `/media`, `/run/media` or `/mnt` need
   `sudo snap connect rust-dicom-station:removable-media` once.
-* **Flathub** ([docs/flatpak.md](docs/flatpak.md)):
-
-  ```
-  flatpak install flathub io.github.alexprotom.rust-dicom-station
-  flatpak run io.github.alexprotom.rust-dicom-station
-  ```
 
 ### macOS
 
@@ -297,9 +291,7 @@ The engines fetch their weights on first use into one model folder
 (`%LOCALAPPDATA%\RustDICOMStation\models` on Windows,
 `~/.local/share/RustDICOMStation/models` on Linux,
 `~/Library/Application Support/RustDICOMStation/models` on macOS,
-`~/snap/rust-dicom-station/common/data/models` in the snap,
-`~/.var/app/io.github.alexprotom.rust-dicom-station/data/RustDICOMStation/models`
-in the Flatpak), movable from any tool window; each engine also has a headless CLI in [examples/](examples/).
+`~/snap/rust-dicom-station/common/data/models` in the snap), movable from any tool window; each engine also has a headless CLI in [examples/](examples/).
 
 If the program will not start at all, it is almost certainly one thing: a
 Windows machine advertising a Vulkan driver that cannot create a device. It
@@ -339,7 +331,6 @@ https://alexprotom.github.io/rust-dicom-station/
 | [docs/architecture.md](docs/architecture.md) | Design, functional overview, module map, threading, the model folder, conventions, testing |
 | [docs/release-versioning.md](docs/release-versioning.md) | How versions and releases are produced: the branch flow, nightly builds, winget, the Snap Store, Homebrew, the Android and iOS packages |
 | [docs/snap.md](docs/snap.md) | The Linux snap: confinement, where its files are, the MCP server in it, building and publishing |
-| [docs/flatpak.md](docs/flatpak.md) | The Flatpak: the sandbox, where its files are, the MCP server in it, building and submitting to Flathub |
 | [docs/macos.md](docs/macos.md) | The macOS package: the two disk images, the first launch, Metal, where its files are, building, signing, notarisation, Homebrew |
 | [docs/android.md](docs/android.md) | The Android package: installing, all files access, what differs on a tablet, where its files are, building and signing |
 | [docs/ios.md](docs/ios.md) | The iOS package for iPad and iPhone: installing (TestFlight, ad hoc, sideloading), getting studies onto the device, what differs on a tablet and a phone, where its files are, building, signing and releasing |

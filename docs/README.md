@@ -35,7 +35,6 @@ Each page here covers one area.
 | [export-and-tools.md](export-and-tools.md) | DICOM export, saving a picture of the views, the model manager, the anonymizer, the test-data generator |
 | [release-versioning.md](release-versioning.md) | Versioning, the branch workflow, how CI produces a release, publishing to winget, the Snap Store and Homebrew |
 | [snap.md](snap.md) | The Linux snap: installing, what the confinement allows, where the files are, graphics, the MCP server, building and publishing |
-| [flatpak.md](flatpak.md) | The Flatpak: installing, what the sandbox allows, where the files are, graphics, the MCP server, building and the Flathub submission |
 | [macos.md](macos.md) | The macOS package: the two disk images, the first launch, where the files are, Metal, the MCP server in the bundle, building, signing, notarisation and Homebrew |
 | [android.md](android.md) | The Android package: installing, all files access, what differs on a tablet, where the files are, the `packaging/android/` crate, building, signing and releasing |
 | [ios.md](ios.md) | The iOS package for iPad and iPhone: installing (TestFlight, ad hoc, sideloading), getting studies onto the device, the folder picker, what differs on a tablet and a phone, the zoom that fits a phone, where the files are, the `packaging/ios/` crate, building, signing and releasing |

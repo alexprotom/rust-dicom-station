@@ -355,9 +355,10 @@ jobs:
   # ios.yml builds the .ipa (iPad and iPhone) and returns it as `ios-ipa`,
   # signed for installation when the IOS_* secrets are set and ad hoc
   # otherwise, and uploads it to TestFlight when the App Store Connect
-  # secrets are set too (docs/ios.md). It also starts the app on a simulated
-  # iPad and iPhone; that part never holds the release up. The GitHub
-  # Release waits for the .ipa, like for the other platforms.
+  # secrets are set too (docs/ios.md). The GitHub Release waits for the
+  # .ipa, like for the other platforms. (The simulator run is for pull
+  # requests that change the iOS packaging, not for releases: one macOS
+  # runner fewer to wait for.)
   ios:
     name: iOS
     needs: version
