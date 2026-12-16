@@ -1175,8 +1175,8 @@ pub fn pacs_exe_path() -> PathBuf {
 
 /// How a person starts this installation's PACS server from a terminal
 /// (`... serve`), by the same rules as the MCP server's command (see
-/// [`McpLaunch::resolve`]): the snap's command, `flatpak run`, the AppImage
-/// with `pacs`, or `rds-pacs` beside this executable.
+/// [`McpLaunch::resolve`]): the snap's command, the AppImage with `pacs`, or
+/// `rds-pacs` beside this executable.
 pub fn pacs_launch() -> McpLaunch {
     let linux_var = |name: &str| {
         if cfg!(target_os = "linux") {
@@ -1185,13 +1185,11 @@ pub fn pacs_launch() -> McpLaunch {
             None
         }
     };
-    let flatpak = linux_var("FLATPAK_ID").map(|v| v.to_string_lossy().into_owned());
     let appimage = linux_var("APPIMAGE").map(PathBuf::from);
     McpLaunch::resolve_app(
         "rds-pacs",
         "pacs",
         snap_env().as_ref(),
-        flatpak.as_deref(),
         appimage,
         pacs_exe_path(),
     )
@@ -1210,29 +1208,21 @@ impl McpLaunch {
     ///
     /// * a snap - the snap's command, `/snap/bin/<name>.rds-mcp`; the binary
     ///   inside the snap cannot be run from outside it;
-    /// * a Flatpak (`$FLATPAK_ID`, set inside the sandbox) - `flatpak run
-    ///   --command=rds-mcp <id>`, for the same reason;
     /// * an AppImage (`$APPIMAGE`, set by its runtime) - the AppImage file
     ///   with `mcp`, which its AppRun dispatches on; the executable beside
     ///   this one lives in a mount that is gone once the program exits;
     /// * anything else - `rds-mcp` beside this executable.
-    fn resolve(
-        snap: Option<&SnapEnv>,
-        flatpak: Option<&str>,
-        appimage: Option<PathBuf>,
-        beside: PathBuf,
-    ) -> McpLaunch {
-        McpLaunch::resolve_app("rds-mcp", "mcp", snap, flatpak, appimage, beside)
+    fn resolve(snap: Option<&SnapEnv>, appimage: Option<PathBuf>, beside: PathBuf) -> McpLaunch {
+        McpLaunch::resolve_app("rds-mcp", "mcp", snap, appimage, beside)
     }
 
     /// [`McpLaunch::resolve`] for any of the installation's executables:
-    /// `app` is its name (the snap's app and the Flatpak's command),
+    /// `app` is its name (the snap's app),
     /// `appimage_arg` the word the AppImage's AppRun dispatches on.
     fn resolve_app(
         app: &str,
         appimage_arg: &str,
         snap: Option<&SnapEnv>,
-        flatpak: Option<&str>,
         appimage: Option<PathBuf>,
         beside: PathBuf,
     ) -> McpLaunch {
@@ -1240,15 +1230,6 @@ impl McpLaunch {
             McpLaunch {
                 command: snap.command(app),
                 args: Vec::new(),
-            }
-        } else if let Some(id) = flatpak {
-            McpLaunch {
-                command: PathBuf::from("flatpak"),
-                args: vec![
-                    "run".to_string(),
-                    format!("--command={app}"),
-                    id.to_string(),
-                ],
             }
         } else if let Some(file) = appimage {
             McpLaunch {
@@ -1295,14 +1276,8 @@ pub fn mcp_client_launch() -> McpLaunch {
             None
         }
     };
-    let flatpak = linux_var("FLATPAK_ID").map(|v| v.to_string_lossy().into_owned());
     let appimage = linux_var("APPIMAGE").map(PathBuf::from);
-    McpLaunch::resolve(
-        snap_env().as_ref(),
-        flatpak.as_deref(),
-        appimage,
-        mcp_exe_path(),
-    )
+    McpLaunch::resolve(snap_env().as_ref(), appimage, mcp_exe_path())
 }
 
 /// The entry an MCP client (Claude Desktop, Claude Code) needs in its
@@ -1864,43 +1839,22 @@ mod tests {
         let snap = snap_vars(&SNAP_VARS).unwrap();
         let appimage = PathBuf::from("/home/u/Apps/RDS.AppImage");
 
-        let plain = McpLaunch::resolve(None, None, None, beside.clone());
+        let plain = McpLaunch::resolve(None, None, beside.clone());
         assert_eq!(plain.command, beside);
         assert!(plain.args.is_empty());
 
-        let a = McpLaunch::resolve(None, None, Some(appimage.clone()), beside.clone());
+        let a = McpLaunch::resolve(None, Some(appimage.clone()), beside.clone());
         assert_eq!(a.command, appimage);
         assert_eq!(a.args, ["mcp"]);
         assert_eq!(a.display(), "/home/u/Apps/RDS.AppImage mcp");
 
-        let f = McpLaunch::resolve(
-            None,
-            Some("io.github.alexprotom.rust-dicom-station"),
-            None,
-            beside.clone(),
-        );
-        assert_eq!(f.command, Path::new("flatpak"));
-        assert_eq!(
-            f.args,
-            [
-                "run",
-                "--command=rds-mcp",
-                "io.github.alexprotom.rust-dicom-station"
-            ]
-        );
-
         // A snap wins: another packaging's variable leaking into it would
         // be stale.
-        let s = McpLaunch::resolve(
-            Some(&snap),
-            Some("io.github.alexprotom.rust-dicom-station"),
-            Some(appimage),
-            beside,
-        );
+        let s = McpLaunch::resolve(Some(&snap), Some(appimage), beside);
         assert_eq!(s.command, Path::new("/snap/bin/rust-dicom-station.rds-mcp"));
         assert!(s.args.is_empty());
 
-        for launch in [plain, a, f, s] {
+        for launch in [plain, a, s] {
             let v: serde_json::Value =
                 serde_json::from_str(&launch.client_snippet()).expect("valid JSON");
             let entry = &v["mcpServers"]["rust-dicom-station"];
@@ -1936,13 +1890,11 @@ mod tests {
     fn the_pacs_server_is_started_the_way_the_installation_offers() {
         let beside = PathBuf::from("/opt/rds/rds-pacs");
         let snap = snap_vars(&SNAP_VARS).unwrap();
-        let resolve = |s, f, a| McpLaunch::resolve_app("rds-pacs", "pacs", s, f, a, beside.clone());
-        assert_eq!(resolve(None, None, None).command, beside);
-        let a = resolve(None, None, Some(PathBuf::from("/x/RDS.AppImage")));
+        let resolve = |s, a| McpLaunch::resolve_app("rds-pacs", "pacs", s, a, beside.clone());
+        assert_eq!(resolve(None, None).command, beside);
+        let a = resolve(None, Some(PathBuf::from("/x/RDS.AppImage")));
         assert_eq!(a.display(), "/x/RDS.AppImage pacs");
-        let f = resolve(None, Some("io.github.alexprotom.rust-dicom-station"), None);
-        assert_eq!(f.args[1], "--command=rds-pacs");
-        let s = resolve(Some(&snap), None, None);
+        let s = resolve(Some(&snap), None);
         assert_eq!(
             s.command,
             Path::new("/snap/bin/rust-dicom-station.rds-pacs")

@@ -543,7 +543,7 @@ only the first scan can be given the second:
   either scan keeps none), not principal axes, which for a shoulder blade
   turn with its shape from patient to patient. Asked for
   (`template::StatsOptions::frames`, `PredictOptions::frames`,
-  `posture_cli --frames`, the MCP's `frames`); by default, and for older
+  `posture_cli --frames` with no number after it, the MCP's `frames`); by default, and for older
   samples (no frames), relations are read in patient axes as before. On the
   supine and upright cohort (15 pairs, all lying HFS first) the leave-one-out was no better
   in the frames: thoracic 3.0 / 1.5 / 7.4 mm against 3.0 / 1.3 / 7.4 in
@@ -998,7 +998,7 @@ and `--arrow-scale`; the scene's camera is a fresh pane's).
 | `crates/rds-domain/src/mcp/tools/posture.rs` | `build_posture_model` (with `sample`, `structures`, `carry`), `build_posture_template`, `list_posture_templates`, `predict_posture` (`scanner_frame`, `scale`), `measure_posture_angles` |
 | `crates/rds-domain/src/mcp/tools/posture_handle.rs`, `view.rs` | the kept model (`posture1`): `posture_frame`, `posture_sample`, `posture_carry`, `posture_tables`, `close_posture`; `render_view` (a plane of a dataset or of the model at a time, as a PNG) |
 | `crates/rds-domain/src/workflow/graph/nodes/posture.rs` | the *Posture model*, *Predict posture* and *Posture sample* steps |
-| `examples/posture_cli.rs` | headless: folders (or `--phantom`, or `--simulate` on one CT) in, tables, the verdict, model file, REG, key frames and the image at a time out; `--anchor auto` by default, `--whole-scan`, `--residual-grid` / `--residual-reg` / `--residual-metric`, `--carry DIR` with `--carry-align rigid\|scanner` (another image of the first position carried), `--wepl GANTRY[,COUCH]`, `--no-smooth`, `--bench-slices N` (live steps timed on the CPU and the GPU, and how far apart they are), `--gif FILE` (the film; `--gif-view` all, axial, sagittal, coronal or 3d, `--gif-width`, `--gif-frames`, `--fps`, `--bounce`, `--wash`, `--gif-field` arrows or grid, `--arrow-spacing`, `--arrow-scale`); `--folds` (where the end folds, by the two bodies nearest); `--residual-fit bspline\|velocity` with `--velocity-iterations`, `--image-weight`, `--organ-weight`, `--outline-weight`, `--fluid`, `--diffusion`, `--sliding`, `--follow A,B`; `--cut-faces on\|off`, `--rib-hinges on\|off`; `--score` (one line for sweeps: Jacobian, inverse consistency, the bones', organs' and viscera's check Dice, the image MAE at the end against the end scan); a cohort: `--out` on a pair writes `sample.json` (`--label`), `--make-template OUT SAMPLE...`, `--loo TEMPLATE`, `--template FILE` with one state (`--no-organs`) or two (the prediction checked against the second; `--leave-out ID`), `--from` / `--to` with `--make-template`, `--carry-export DIR` and `--carry-into SPEC` (the carried image at the last state as DICOM of its own modality), `--soft-tissue NAMES\|default` (its soft tissue onto the last scan's contours first); `--template` with one state reads its names as the template's; `--scanner-frame`, `--scale KEY=VALUE`, `--frames` (with `--loo` too) |
+| `examples/posture_cli.rs` | headless: folders (or `--phantom`, or `--simulate` on one CT) in, tables, the verdict, model file, REG, key frames and the image at a time out; `--anchor auto` by default, `--whole-scan`, `--residual-grid` / `--residual-reg` / `--residual-metric`, `--carry DIR` with `--carry-align rigid\|scanner` (another image of the first position carried), `--wepl GANTRY[,COUCH]`, `--no-smooth`, `--bench-slices N` (live steps timed on the CPU and the GPU, and how far apart they are), `--gif FILE` (the film; `--gif-view` all, axial, sagittal, coronal or 3d, `--gif-width`, `--gif-frames`, `--fps`, `--bounce`, `--wash`, `--gif-field` arrows or grid, `--arrow-spacing`, `--arrow-scale`); `--folds` (where the end folds, by the two bodies nearest); `--residual-fit bspline\|velocity` with `--velocity-iterations`, `--image-weight`, `--organ-weight`, `--outline-weight`, `--fluid`, `--diffusion`, `--sliding`, `--follow A,B`; `--cut-faces on\|off`, `--rib-hinges on\|off`; `--score` (one line for sweeps: Jacobian, inverse consistency, the bones', organs' and viscera's check Dice, the image MAE at the end against the end scan); a cohort: `--out` on a pair writes `sample.json` (`--label`), `--make-template OUT SAMPLE...`, `--loo TEMPLATE`, `--template FILE` with one state (`--no-organs`) or two (the prediction checked against the second; `--leave-out ID`), `--from` / `--to` with `--make-template`, `--carry-export DIR` and `--carry-into SPEC` (the carried image at the last state as DICOM of its own modality), `--soft-tissue NAMES\|default` (its soft tissue onto the last scan's contours first); `--template` with one state reads its names as the template's; `--scanner-frame`, `--scale KEY=VALUE`, `--frames` with no number after it (with `--loo` too; `--frames N`, a whole number, is the count of key frames) |
 
 ## Verification
 
@@ -1177,8 +1177,8 @@ The plan left these open; the window starts from:
   organs with it;
 - a statistical model over many states (see *Smooth chains* for why): a
   template keeps medians per joint and per organ, not a model of the
-  deformation's modes, and reads rotations in the first state's patient
-  axes rather than in anatomical bone frames;
+  deformation's modes (its rotations are read in the first state's patient
+  axes unless the anatomical bone frames are asked for, see *Templates*);
 - a residual layer with velocities continuous across a chain's states.
 
 ## References

@@ -14,7 +14,8 @@
 //! recommended TotalSegmentator model, every open-licence model, every
 //! model) and a list to pick from, each row with its licence; the command
 //! line takes the same sets or model keys. Non-commercial weights are
-//! fetched only when chosen, never redistributed. The licensed
+//! fetched only when chosen, never redistributed; SegVol's and MedSAM2's
+//! are not offered at all (see `offered`). The licensed
 //! TotalSegmentator models need the user's licence number, read from the
 //! viewer's own settings file of the user running the setup (which the
 //! window writes it to when typed there); without one they are skipped.
@@ -78,14 +79,28 @@ mod imp {
         }
     }
 
+    /// What the setup offers: the inventory without SegVol and MedSAM2.
+    ///
+    /// Their weights are fetched by the viewer alone, at the user's request
+    /// from the section that runs them: SegVol's carry no licence
+    /// declaration at all, MedSAM2's are for research and education only
+    /// (docs/segvol.md, docs/medsam2.md). A key of theirs given on the
+    /// command line is refused as unknown.
+    fn offered() -> Vec<ModelAsset> {
+        m::inventory()
+            .into_iter()
+            .filter(|a| !matches!(a.engine, m::Engine::SegVol | m::Engine::MedSam2))
+            .collect()
+    }
+
     /// Every model the setup can fetch, with what is already in `root`.
     pub fn rows(root: &Path) -> Vec<Row> {
-        m::inventory().iter().map(|a| row(a, root)).collect()
+        offered().iter().map(|a| row(a, root)).collect()
     }
 
     /// The models a choice stands for.
     fn chosen(models: &Models) -> Vec<ModelAsset> {
-        let inv = m::inventory();
+        let inv = offered();
         match models {
             Models::None => Vec::new(),
             Models::Recommended => inv
@@ -106,7 +121,7 @@ mod imp {
         let Models::Pick(keys) = models else {
             return Vec::new();
         };
-        let inv = m::inventory();
+        let inv = offered();
         keys.iter()
             .filter(|k| !inv.iter().any(|a| a.key.eq_ignore_ascii_case(k)))
             .cloned()

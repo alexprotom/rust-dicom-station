@@ -95,8 +95,9 @@ module's **Workspace A / B** row; the sections share one layout, see
   structures*, opens its own three choices below it: **Weights** v2 or v3,
   the resolution (3 mm, 1.5 mm, 6 mm, each with what it still has to
   download) and, for v3, the **small network**. Every other model is an
-  entry of its own under its group (*TotalSegmentator MR*, *Thorax*,
-  *Abdomen*, *Head and neck*, *Bones*, *Brain*, *Licensed
+  entry of its own under its group (*MR whole body*, *Body outline*,
+  *Thorax*, *Abdomen*, *Head and neck*, *Bones*, *Brain*, *MR* (the MR
+  task models: vertebrae, liver segments), *Licensed
   (TotalSegmentator)*, *Tumours and organs (nnU-Net v1)*, *Lungs
   (lungmask)*, *Whole body (SegResNet)*, *VISTA-3D*, *NV-Segment-CTMR
   (VISTA-3D, CT and MR)*, *Your nnU-Net models*), with its modality and

@@ -78,8 +78,18 @@ jobs:
           echo "::error::the Snap Store could not be reached for LXD"
           exit 1
 
+      # In a release, the licences of every crate the package links
+      # (release.yml's `notices` job), which the build copies in. There is
+      # no such artifact in any other run, hence the step may fail.
+      - name: Download the third-party notices
+        continue-on-error: true
+        uses: actions/download-artifact@v5
+        with:
+          name: third-party-notices
+          path: .
+
       # snapcraft in a fresh LXD container: rustup, the GNOME SDK and the
-      # release build of both executables. Nothing is cached between runs.
+      # release build of the three executables. Nothing is cached between runs.
       - name: Build snap
         id: build
         uses: snapcore/action-build@v1
@@ -135,7 +145,10 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          sudo apt-get update
+          # A third-party repository of the runner image (packages.microsoft.com
+          # answered 403 on 2026-12-15) must not stop the job: the install below
+          # needs only the Ubuntu archive, and fails by itself if that is missing.
+          sudo apt-get update || echo "::warning::apt-get update could not read every repository; installing from the lists it did read"
           sudo apt-get install -y --no-install-recommends xvfb xauth
           # `shell: bash` runs the step with errexit, and the command here is
           # one that has to fail: `timeout` kills the viewer and exits 124,

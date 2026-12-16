@@ -28,7 +28,8 @@ here.
 The sidebar *Segmentations* section shows the series as tree nodes and, below
 the active one, its segments: visibility, color, active selection, volume in
 cm³, per-stroke undo (**Ctrl+Z**), delete, and conversion to RTSTRUCT
-(**→RS**, below). *All* / *None* tick every segment or none, Shift-click
+(*Copy to ▸ an RT structure set* on the series or the ticked segments, or
+*▣ To RT structure* in the Structure editor; below). *All* / *None* tick every segment or none, Shift-click
 extends a range, and the tick doubles as the selection for the actions beneath -
 copy, move, remove, and *💾* to export just those segments as a DICOM SEG
 file. See [viewer.md](viewer.md#structures-and-segmentations-in-the-tree).
@@ -122,9 +123,11 @@ to an RT structure and carry on with the contour tools. It is the same
 section the editor shows for a structure, with the mask's own verbs in it:
 [contours.md](contours.md#editing-a-segmentation).
 
-## Mask → RTSTRUCT (→RS)
+## Mask → RTSTRUCT
 
-The **→RS** button converts a mask to RTSTRUCT closed planar contours: per
+*Copy to ▸ an RT structure set* (the series' or the ticked segments' menu
+in the tree) and *▣ To RT structure* (the Structure editor, on the edited
+segment) convert a mask to RTSTRUCT closed planar contours: per
 axial slice, the outline of the voxels themselves, traced along their edges,
 with collinear points merged and the points mapped to patient coordinates.
 The outline encloses exactly the voxels, so the ROI's planimetric volume is

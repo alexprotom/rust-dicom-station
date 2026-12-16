@@ -83,7 +83,10 @@ jobs:
       # eframe/winit need X11, Wayland and xkbcommon headers to build on Linux.
       - name: Install Linux GUI build dependencies
         run: |
-          sudo apt-get update
+          # A third-party repository of the runner image (packages.microsoft.com
+          # answered 403 on 2026-12-15) must not stop the job: the install below
+          # needs only the Ubuntu archive, and fails by itself if that is missing.
+          sudo apt-get update || echo "::warning::apt-get update could not read every repository; installing from the lists it did read"
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev libx11-dev \
             libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
@@ -98,20 +101,15 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
 
-  # The one thing the Linux lint job cannot see: code behind `cfg(windows)`
-  # and `cfg(target_os = "macos")` - the Metal arm of src/gfx.rs, the
-  # Application Support paths in src/settings.rs. This used to be a step in
-  # the test jobs, but clippy's type-check shares nothing with the test
-  # build (see the top), so there it was a whole second graph in front of the
-  # tests - 1 to 1.5 minutes warm and 8.5 cold on Windows, on the job every
-  # pull request waits for. Here it runs alongside them.
-  clippy-platform:
-    name: clippy (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-26]
+  # The one thing the Linux lint job cannot see: code behind `cfg(windows)`.
+  # This used to be a step in the test jobs, but clippy's type-check shares
+  # nothing with the test build (see the top), so there it was a whole second
+  # graph in front of the tests - 1 to 1.5 minutes warm and 8.5 cold on
+  # Windows, on the job every pull request waits for. Here it runs alongside
+  # them. The macOS counterpart is a step of the `macos` job below.
+  clippy-windows:
+    name: clippy (windows-latest)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
 
@@ -123,13 +121,13 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # With the PACS server: it ships on both, and it is the one part of
-      # the code base that only these two would otherwise first compile at
-      # release time. Features add, so the default build is checked as well.
+      # With the PACS server: it ships on Windows, and it is the one part of
+      # the code base that would otherwise first compile there at release
+      # time. Features add, so the default build is checked as well.
       - name: cargo clippy
         run: cargo clippy --features pacs-server --all-targets -- -D warnings
 
-  # The test suite, on all three desktop platforms.
+  # The test suite, on Linux and Windows here and on macOS in the `macos` job.
   #
   # Linux runs it with the default features, `gpu` included. Windows and
   # macOS run it without them (`--no-default-features`, the CPU-only build).
@@ -156,11 +154,6 @@ jobs:
   # (crates/rds-engines) and the core crate are default members of the
   # workspace, so their unit tests run here too.
   #
-  # macOS runs on the Apple Silicon image and needs no system packages - the
-  # window stack is Metal and AppKit, which come with the SDK. The Intel
-  # half of the release is a cross-compilation and is checked by macos.yml;
-  # nothing about this repository's code differs between the two.
-  #
   # The GPU agreement test is #[ignore]d on purpose: runners expose a
   # *software* adapter (Mesa's lavapipe on Linux, WARP on Windows), and
   # driving twelve transformer blocks through a rasterizer takes minutes and
@@ -171,13 +164,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-26]
+        os: [ubuntu-latest, windows-latest]
         include:
           - os: ubuntu-latest
             features: ""
           - os: windows-latest
-            features: --no-default-features
-          - os: macos-26
             features: --no-default-features
     steps:
       - uses: actions/checkout@v5
@@ -187,7 +178,10 @@ jobs:
       - name: Install Linux GUI build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          # A third-party repository of the runner image (packages.microsoft.com
+          # answered 403 on 2026-12-15) must not stop the job: the install below
+          # needs only the Ubuntu archive, and fails by itself if that is missing.
+          sudo apt-get update || echo "::warning::apt-get update could not read every repository; installing from the lists it did read"
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev libx11-dev \
             libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
@@ -203,9 +197,85 @@ jobs:
       - name: cargo nextest
         run: cargo nextest run ${{ matrix.features }} --lib --bins --tests ${{ env.NO_RUN }}
 
+  # Everything about Apple, in one job on one runner.
+  #
+  # GitHub's macOS arm64 runners are scarce at busy hours: a job that finds
+  # none within about fifteen minutes is cancelled ("not acquired by Runner
+  # of type hosted"), and the run fails without a line of code checked. A
+  # pull request used to ask for four of them (clippy and tests here, the
+  # Intel check in macos.yml, the iOS check in ios.yml), so one in four
+  # missing a runner was enough to turn it red. Here it asks for one. The
+  # steps run one after another - longer than four jobs at once, but a job
+  # that starts beats four that might not; retry-runners.yml re-runs the
+  # rare run that still finds no runner.
+  #
+  # The Apple Silicon image needs no system packages: the window stack is
+  # Metal and AppKit, which come with the SDK.
+  macos:
+    name: macOS (clippy, tests, Intel and iOS checks)
+    runs-on: macos-26
+    env:
+      # iOS / iPadOS 15, as packaging/ios/build-ipa.sh builds it.
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin, aarch64-apple-ios
+          components: clippy, rustfmt
+
+      # Two workspaces, one cache: the root and packaging/ios (a workspace of
+      # its own, with its own target folder).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            packaging/ios
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # `cfg(target_os = "macos")`: the Metal arm of gfx.rs, the Application
+      # Support paths of settings.rs. With the PACS server, which ships in
+      # the bundle; features add, so the default build is checked as well.
+      - name: cargo clippy
+        run: cargo clippy --features pacs-server --all-targets -- -D warnings
+
+      # The CPU-only build, for the reason given at the test job.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: cargo nextest
+        run: cargo nextest run --no-default-features --lib --bins --tests ${{ env.NO_RUN }}
+
+      # The Intel half of the release is a cross-compilation from this
+      # runner (macos.yml). A `check`, not a `build`: what can break is a
+      # dependency that does not compile for x86_64-apple-darwin, and that
+      # shows without linking. The library and the binaries the bundle
+      # ships, not the tests and examples.
+      - name: cargo check (Intel, with the MCP and PACS servers)
+        run: cargo check --features mcp,pacs-server --target x86_64-apple-darwin
+
+      # The iOS crate: rustfmt (the root's `cargo fmt --all` does not reach
+      # it), clippy for aarch64-apple-ios - which compiles the whole viewer
+      # for iOS, the cross-compilation proof - and its own unit tests on the
+      # host (its stub `main` and the safe-area arithmetic: seconds).
+      - name: iOS - rustfmt
+        working-directory: packaging/ios
+        run: cargo fmt --check
+
+      - name: iOS - clippy (aarch64-apple-ios)
+        working-directory: packaging/ios
+        run: cargo clippy --target aarch64-apple-ios -- -D warnings
+
+      - name: iOS - unit tests (host)
+        if: github.event_name != 'push'
+        working-directory: packaging/ios
+        run: cargo test
+
   # The pure-CPU build the README documents: the GPU inference backend is
-  # behind the default `gpu` feature. The Windows and macOS test jobs build
-  # and run this configuration; this job adds what they leave out, the
+  # behind the default `gpu` feature. The Windows and macOS tests build and
+  # run this configuration; this job adds what they leave out, the
   # examples, for which a type-check is enough.
   cpu-only:
     name: check (CPU only)
@@ -217,7 +287,10 @@ jobs:
 
       - name: Install Linux GUI build dependencies
         run: |
-          sudo apt-get update
+          # A third-party repository of the runner image (packages.microsoft.com
+          # answered 403 on 2026-12-15) must not stop the job: the install below
+          # needs only the Ubuntu archive, and fails by itself if that is missing.
+          sudo apt-get update || echo "::warning::apt-get update could not read every repository; installing from the lists it did read"
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev libx11-dev \
             libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
@@ -246,7 +319,10 @@ jobs:
 
       - name: Install Linux GUI build dependencies
         run: |
-          sudo apt-get update
+          # A third-party repository of the runner image (packages.microsoft.com
+          # answered 403 on 2026-12-15) must not stop the job: the install below
+          # needs only the Ubuntu archive, and fails by itself if that is missing.
+          sudo apt-get update || echo "::warning::apt-get update could not read every repository; installing from the lists it did read"
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev libx11-dev \
             libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
@@ -283,7 +359,10 @@ jobs:
 
       - name: Install Linux GUI build dependencies
         run: |
-          sudo apt-get update
+          # A third-party repository of the runner image (packages.microsoft.com
+          # answered 403 on 2026-12-15) must not stop the job: the install below
+          # needs only the Ubuntu archive, and fails by itself if that is missing.
+          sudo apt-get update || echo "::warning::apt-get update could not read every repository; installing from the lists it did read"
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev libx11-dev \
             libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev

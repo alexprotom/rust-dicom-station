@@ -192,6 +192,16 @@ jobs:
             echo "::warning::ANDROID_KEYSTORE_BASE64 is not set - this APK is signed with a debug key and will not install over a release or nightly."
           fi
 
+      # In a release, the licences of every crate the package links
+      # (release.yml's `notices` job), which the build copies in. There is
+      # no such artifact in any other run, hence the step may fail.
+      - name: Download the third-party notices
+        continue-on-error: true
+        uses: actions/download-artifact@v5
+        with:
+          name: third-party-notices
+          path: .
+
       - name: Build the APK
         shell: bash
         env:

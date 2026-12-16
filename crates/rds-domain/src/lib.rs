@@ -64,6 +64,7 @@ pub mod setup;
 pub mod simulate;
 pub mod sop;
 pub mod structops;
+pub mod surface_export;
 pub mod templates;
 pub mod testdata;
 pub mod workflow;

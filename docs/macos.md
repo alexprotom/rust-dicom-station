@@ -77,14 +77,14 @@ incomplete download is the first thing to rule out - the release's
 name, and holding ⌥ while the *Go* menu is open lists it.
 
 Models are not in the disk image. They are downloaded on first use into the
-folder above, or into whatever *Model manager* points at, exactly as on the
+folder above, or into whatever *Tools ▸ Downloaded models* points at, exactly as on the
 other platforms.
 
 ## Graphics
 
 Metal, and only Metal. Apple deprecated OpenGL and never shipped Vulkan, and
 `wgpu` reaches neither on macOS without a translation layer this program
-does not link - so *View ▸ Graphics backend* offers *Automatic* and *Metal*
+does not link - so *Settings ▸ Graphics backend* offers *Automatic* and *Metal*
 there and nothing else, and the start-up fallback that saves a Windows
 machine with a broken Vulkan driver has nothing to fall back to. This is not
 a limitation in practice: every Mac that runs macOS 12 has a working Metal
@@ -132,10 +132,10 @@ The result is `packaging/macos/out/rust-dicom-station-<version>-macos-<arch>.dmg
 [packaging/macos/README.md](../packaging/macos/README.md) covers the options, what goes into
 the bundle and why.
 
-The workflow builds the images on every pull request into `main` as well as
-during the release, so the packaging is exercised by a check rather than
-first run while a release is being published; a pull request into any other
-branch only cross-compiles the Intel target, which is the cheap half.
+The workflow builds the images during the release and on *Actions > macOS >
+Run workflow*. Pull requests do not run it: the `macos` job of
+[ci.yml](../.github/workflows/ci.yml) checks the code on macOS, the Intel
+cross-compilation included, on one runner.
 
 An Apple Silicon Mac builds both architectures; an Intel Mac builds only its
 own. This is why the release builds both on an Apple Silicon runner and

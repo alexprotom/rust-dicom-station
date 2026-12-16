@@ -191,6 +191,12 @@ printf 'APPL????' > "$app/PkgInfo"
 # comment in the file says which APIs and why).
 cp "$here/PrivacyInfo.xcprivacy" "$app/PrivacyInfo.xcprivacy"
 plutil -lint "$app/PrivacyInfo.xcprivacy" >/dev/null
+# The licence, and the licences of the crates linked in when the release
+# made them (packaging/notices/; absent from a local build). Before the
+# signature, which covers every file of the bundle.
+for f in LICENSE.txt THIRD-PARTY-NOTICES.txt; do
+    if [ -f "$root/$f" ]; then cp "$root/$f" "$app/$f"; fi
+done
 
 # The icon: actool turns the asset catalog into Assets.car plus the loose
 # PNGs older systems read, and writes the Info.plist entries that name them

@@ -141,6 +141,16 @@ rm -f "$out/res.zip" "$out/unsigned.apk" "$out/aligned.apk"
 # zip stores the path relative to the working directory, which is why it is
 # run from out/: the entry must be exactly lib/arm64-v8a/librust_dicom_station.so.
 (cd "$out" && zip -q -u unsigned.apk "lib/$abi/librust_dicom_station.so")
+# The licence, and the licences of the crates linked in when the release
+# made them (packaging/notices/; absent from a local build), as assets/;
+# before the alignment and the signature, like the library.
+mkdir -p "$out/assets"
+for f in LICENSE.txt THIRD-PARTY-NOTICES.txt; do
+    if [ -f "$root/$f" ]; then
+        cp "$root/$f" "$out/assets/$f"
+        (cd "$out" && zip -q -u unsigned.apk "assets/$f")
+    fi
+done
 
 # ---- 4. align and sign -------------------------------------------------------
 "$zipalign" -f 4 "$out/unsigned.apk" "$out/aligned.apk"

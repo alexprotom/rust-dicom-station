@@ -108,9 +108,10 @@
 //! * `--loo TEMPLATE` - the summary and the leave-one-out of a template:
 //!   each patient's bones predicted from the others' joints against its own
 //!   fitted motions, and its organs with the others' offsets, and its root's
-//!   orientation in the second scanner; `--frames` reads the
-//!   relations in the bones' anatomical frames instead of the first
-//!   state's patient axes (to compare), `--scale KEY=VALUE` scales them by a
+//!   orientation in the second scanner; `--frames` with no number after
+//!   it reads the relations in the bones' anatomical frames instead of the
+//!   first state's patient axes (to compare; `--frames N`, a whole number,
+//!   is always the count of key frames above), `--scale KEY=VALUE` scales them by a
 //!   posture parameter (`hip_flexion_l=60`, `posture=45`);
 //! * `--template FILE` with one state - the second state predicted from the
 //!   template instead of fitted to a scan (`workflow::posture::predict`);
@@ -230,7 +231,7 @@ fn bench_slices(
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    const VALUED: [&str; 50] = [
+    const VALUED: [&str; 49] = [
         "--fluid",
         "--diffusion",
         "--scale",
@@ -276,7 +277,6 @@ fn main() -> Result<()> {
         "--posture",
         "--joint",
         "--out",
-        "--frames",
         "--show",
         "--export",
         "--angle",
@@ -301,11 +301,22 @@ fn main() -> Result<()> {
             .transpose()
             .map(|v| v.unwrap_or(d))
     };
+    // `--frames` is two options told apart by what follows it: a whole
+    // number is the count of key frames to write (`--frames 5`), anything
+    // else (a folder, another option, nothing) leaves it a switch, the
+    // bones' anatomical frames of a template. Taking the next word as its
+    // value either way swallowed the first sample of a `--make-template`.
+    let key_frames: Option<usize> = opt("--frames").and_then(|v| v.parse::<usize>().ok());
+    let bone_frames = has("--frames") && key_frames.is_none();
     let mut folders = Vec::new();
     let mut k = 0;
     while k < args.len() {
         if VALUED.contains(&args[k].as_str()) {
             k += 2;
+            continue;
+        }
+        if args[k] == "--frames" {
+            k += if key_frames.is_some() { 2 } else { 1 };
             continue;
         }
         if !args[k].starts_with("--") {
@@ -323,7 +334,7 @@ fn main() -> Result<()> {
         })
         .transpose()?;
     let stats = template::StatsOptions {
-        frames: has("--frames"),
+        frames: bone_frames,
         scale: scale.clone(),
     };
     // ---- a cohort: templates from samples, and their leave-one-out ----
@@ -511,10 +522,10 @@ fn main() -> Result<()> {
         // One scan, its structures named its own way (an MR's from
         // TotalSegmentator MR or from TotalSegmentator on its synthetic CT):
         // read as the template's names first.
-        Some(t) if has("--scanner-frame") || scale.is_some() || has("--frames") => {
+        Some(t) if has("--scanner-frame") || scale.is_some() || bone_frames => {
             let opts = wp::PredictOptions {
                 organs: !has("--no-organs"),
-                frames: has("--frames"),
+                frames: bone_frames,
                 scale: scale.clone(),
                 scanner_frame: has("--scanner-frame"),
             };
@@ -804,7 +815,7 @@ fn main() -> Result<()> {
         if let Some(c) = &checked {
             std::fs::write(out.join("check.csv"), check_csv(c))?;
         }
-        let frames = num("--frames", 0.0)? as usize;
+        let frames = key_frames.unwrap_or(0);
         if frames > 0 {
             let dir = out.join("frames");
             std::fs::create_dir_all(&dir)?;

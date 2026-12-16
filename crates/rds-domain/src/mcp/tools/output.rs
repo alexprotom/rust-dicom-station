@@ -368,3 +368,116 @@ pub fn anonymize(core: &mut Core, a: AnonymizeArgs, p: &Progress) -> Result<Valu
         "note": "open the folder with open_dataset; it passes the PHI gate",
     }))
 }
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SurfacesArgs {
+    pub dataset: String,
+    /// `stl` (binary, one file per structure), `obj` (one file with the
+    /// colours in an .mtl) or `usd` (an OpenUSD .usda text layer).
+    #[serde(default = "default_surface_format")]
+    pub format: String,
+    /// Structures or segments by name (case-insensitive). Empty: every
+    /// structure of `set`, or of the dataset's first structure set.
+    #[serde(default)]
+    pub structures: Vec<String>,
+    /// The structure set or segmentation series, by label.
+    #[serde(default)]
+    pub set: Option<String>,
+    /// Name of the folder under the session's output folder.
+    #[serde(default)]
+    pub folder: Option<String>,
+}
+
+fn default_surface_format() -> String {
+    "stl".into()
+}
+
+/// The structures of a dataset as surfaces, for other programs: STL, OBJ
+/// or OpenUSD in patient coordinates (DICOM LPS, mm), as
+/// [`crate::surface_export`] writes them.
+pub fn export_surfaces(core: &mut Core, a: SurfacesArgs, p: &Progress) -> Result<Value> {
+    use crate::surface_export::{self, Format};
+    use crate::workflow::select::{self, Source};
+    let format = Format::from_key(&a.format)
+        .ok_or_else(|| anyhow::anyhow!("format must be stl, obj or usd (got '{}')", a.format))?;
+    let ds = core.session.dataset(&a.dataset)?;
+    let study = &ds.study;
+    let all = select::list(study);
+    // Which entries: the names asked for, or a whole set.
+    let entries: Vec<&select::Entry> = if a.structures.is_empty() {
+        let first = all
+            .iter()
+            .find(|e| a.set.as_deref().is_none_or(|l| e.set_label == l))
+            .ok_or_else(|| match &a.set {
+                Some(l) => anyhow::anyhow!("no structure set or segmentation '{l}'"),
+                None => anyhow::anyhow!("{} has no structures", a.dataset),
+            })?;
+        all.iter()
+            .filter(|e| e.kind == first.kind && e.set == first.set)
+            .collect()
+    } else {
+        let mut out = Vec::new();
+        for name in &a.structures {
+            let lower = name.to_lowercase();
+            let e = all
+                .iter()
+                .filter(|e| a.set.as_deref().is_none_or(|l| e.set_label == l))
+                .rfind(|e| e.name.to_lowercase() == lower)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("no structure '{}' in {}", clean_text(name), a.dataset)
+                })?;
+            out.push(e);
+        }
+        out
+    };
+    let mut surfaces = Vec::new();
+    let mut without = Vec::new();
+    for (k, e) in entries.iter().enumerate() {
+        p.set(format!("Meshing {} of {}", k + 1, entries.len()));
+        if p.cancelled() {
+            bail!(crate::progress::CANCELLED);
+        }
+        let made = select::structure(study, e).and_then(|s| match &s.source {
+            Source::Contours(roi) => {
+                crate::mesh3d::build_roi_mesh(0, roi).map(|m| surface_export::Surface {
+                    name: s.name.clone(),
+                    color: s.color,
+                    verts: m.verts,
+                    tris: m.tris,
+                })
+            }
+            Source::Mask { grid, .. } => s
+                .mask_on(grid)
+                .ok()
+                .and_then(|mask| surface_export::of_mask(&s.name, s.color, &mask, grid)),
+        });
+        match made {
+            Some(s) => surfaces.push(s),
+            None => without.push(clean_text(&e.name)),
+        }
+    }
+    let out = core.session.fresh_out_subdir(
+        a.folder
+            .as_deref()
+            .unwrap_or(&format!("{}-surfaces", a.dataset)),
+    )?;
+    let target = if format.writes_folder() {
+        out.clone()
+    } else {
+        out.join(format!("structures.{}", format.extension()))
+    };
+    let files = surface_export::write(format, &surfaces, &target)?;
+    Ok(json!({
+        "dataset": a.dataset,
+        "format": format.key(),
+        "folder": out.to_string_lossy(),
+        "files": files
+            .iter()
+            .filter_map(|f| f.file_name().map(|n| n.to_string_lossy().to_string()))
+            .collect::<Vec<_>>(),
+        "structures": surfaces.iter().map(|s| clean_text(&s.name)).collect::<Vec<_>>(),
+        "without_surface": without,
+        "coordinates": "patient coordinates, DICOM LPS, millimetres",
+    }))
+}

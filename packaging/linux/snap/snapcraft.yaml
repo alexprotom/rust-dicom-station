@@ -146,6 +146,13 @@ parts:
         "$CRAFT_PART_INSTALL/usr/share/applications/rust-dicom-station.desktop"
       install -Dm644 assets/rust-dicom-station.png \
         "$CRAFT_PART_INSTALL/usr/share/icons/hicolor/256x256/apps/rust-dicom-station.png"
+      # The licence, and the licences of the crates linked in when the
+      # release made them (packaging/notices/; absent from a local build).
+      for f in LICENSE.txt THIRD-PARTY-NOTICES.txt; do
+        if [ -f "$f" ]; then
+          install -Dm644 "$f" "$CRAFT_PART_INSTALL/usr/share/doc/rust-dicom-station/$f"
+        fi
+      done
 
   # In an X11 session the window system library opens libxkbcommon-x11 for
   # the keyboard, and refuses to open a window without it. The GNOME runtime

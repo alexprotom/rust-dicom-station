@@ -890,6 +890,8 @@ impl ViewerApp {
             self.show_workspace(target);
         }
 
+        self.poll_surface_job(ctx);
+
         // Poll background export.
         match poll_job(&mut self.export_job, ctx, "Export", &mut self.error) {
             Some(Ok(sum)) => {

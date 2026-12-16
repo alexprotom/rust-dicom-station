@@ -197,7 +197,7 @@ count before the run.
 
 KonfAI's `konfai-apps fine-tune` makes checkpoints of the same network from a
 department's own registered MR-CT or CBCT-CT pairs (45 cases were enough for
-the Dixon app). *Tools ▸ Models ▸ Your TotalSynth checkpoints ▸ ➕ Add a
+the Dixon app). *Tools ▸ Downloaded models ▸ Your TotalSynth checkpoints ▸ ➕ Add a
 checkpoint folder* takes a folder of them (`CV_0.pt`, `CV_1.pt`, ... or any
 `.pt`): it is then offered by *Image synthesis*, the MCP tools and the
 workflow step beside the published apps, its checkpoints averaged like

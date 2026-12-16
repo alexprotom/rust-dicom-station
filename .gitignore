@@ -3,3 +3,5 @@
 /snap
 /plans
 /paper
+# Made by packaging/notices/generate.sh for the release, not committed.
+/THIRD-PARTY-NOTICES.txt
