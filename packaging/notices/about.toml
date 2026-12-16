@@ -1,0 +1,43 @@
+# cargo-about: the licences of every crate the release builds link, with
+# their full texts, into THIRD-PARTY-NOTICES.txt (generate.sh beside this).
+#
+# `accepted` lists every licence the dependency graph uses, in order of
+# preference: where a crate offers a choice ("MIT OR Apache-2.0") the first
+# one listed here is the one reproduced. A crate under a licence not on the
+# list fails the run, so a new licence is noticed rather than shipped
+# unread.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CC0-1.0",
+    "Unlicense",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+    "NCSA",
+    "IJG",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+
+# The platforms the release ships for: the desktop three, Android and iOS.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-linux-android",
+    "aarch64-apple-ios",
+]
+
+# This program's own crates are MIT; LICENSE.txt is theirs.
+ignore-dev-dependencies = true
+ignore-build-dependencies = false

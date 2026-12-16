@@ -368,6 +368,14 @@ fn exercise(policy: PhiPolicy, tag: &str) {
         json!({"reg": "reg1", "step_mm": 10.0}),
     )
     .unwrap();
+    let su = call(
+        c,
+        l,
+        "export_surfaces",
+        json!({"dataset": "ds1", "format": "obj"}),
+    )
+    .unwrap();
+    assert!(!su["files"].as_array().unwrap().is_empty(), "{su}");
     // By structures: an unknown one (the error lists what there is), then
     // the target and the body of phase 0 laid onto the 50% phase.
     let _ = call(

@@ -65,11 +65,13 @@ publisher" warning on first run.
   run of a model does not wait for its download. Nothing is fetched by
   default. The options page offers *Recommended* (TotalSegmentator `total`
   at 3 mm, 135 MB), *Every open-licence model* (Apache-2.0 and MIT), *Every
-  model* (the non-commercial ones too: nnInteractive, MedSAM2, SegVol, the
-  nnU-Net v1 tumour models, NV-Segment-CTMR, `brain_aneurysm`, and the
-  licensed TotalSegmentator models when a licence number is set) and *Choose
+  model* (the non-commercial ones too: nnInteractive, the nnU-Net v1
+  tumour models, NV-Segment-CTMR, `brain_aneurysm`, and the licensed
+  TotalSegmentator models when a licence number is set) and *Choose
   the models one by one*, a list grouped by engine with each model's
-  licence and size. What a choice still has to fetch, and how many of its
+  licence and size (SegVol and MedSAM2 are not in it: their weights are
+  fetched by the viewer only, at your request; see docs/segvol.md and
+  docs/medsam2.md). What a choice still has to fetch, and how many of its
   models are for non-commercial use only, is shown under it. Non-commercial
   weights are downloaded only when chosen, to this computer, and never
   redistributed. The weights go where the viewer keeps every engine's: the

@@ -541,6 +541,39 @@ fn open_repaired(path: &Path, until: Option<Tag>) -> Result<DefaultDicomObject> 
 mod tests {
     use super::*;
 
+    /// The compressed pixel data the loader decodes: JPEG (baseline,
+    /// extended, lossless), RLE, deflate, and - through the pure-Rust port
+    /// of OpenJPEG, `dicom-pixeldata`'s `openjp2` feature - JPEG 2000 and
+    /// High-Throughput JPEG 2000. JPEG-LS has no decoder short of the C++
+    /// CharLS library, which this program does not link: it stays
+    /// unsupported, and the README says so.
+    #[test]
+    fn jpeg_2000_decodes_and_jpeg_ls_does_not() {
+        let decodes = |uid: &str| {
+            TransferSyntaxRegistry
+                .get(uid)
+                .unwrap_or_else(|| panic!("{uid} is not in the registry"))
+                .can_decode_all()
+        };
+        for uid in [
+            "1.2.840.10008.1.2.4.50",  // JPEG baseline
+            "1.2.840.10008.1.2.4.51",  // JPEG extended
+            "1.2.840.10008.1.2.4.57",  // JPEG lossless
+            "1.2.840.10008.1.2.4.70",  // JPEG lossless, first-order prediction
+            "1.2.840.10008.1.2.5",     // RLE lossless
+            "1.2.840.10008.1.2.1.99",  // deflated explicit VR little endian
+            "1.2.840.10008.1.2.4.90",  // JPEG 2000 lossless
+            "1.2.840.10008.1.2.4.91",  // JPEG 2000
+            "1.2.840.10008.1.2.4.201", // HTJ2K lossless
+            "1.2.840.10008.1.2.4.203", // HTJ2K
+        ] {
+            assert!(decodes(uid), "{uid} cannot be decoded");
+        }
+        for uid in ["1.2.840.10008.1.2.4.80", "1.2.840.10008.1.2.4.81"] {
+            assert!(!decodes(uid), "{uid}: JPEG-LS decodes after all");
+        }
+    }
+
     /// [`sniff`] on bytes already in memory.
     fn sniff_bytes(b: &[u8]) -> Option<Enc> {
         sniff(&mut &b[..])

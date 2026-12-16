@@ -125,7 +125,9 @@ The radiographs against DRRs of the CT, coarse to fine:
   border of the image and, with a box, what the box does not project onto
   (the DRR is rendered there only, and a few pixels around for the
   measure's kernels):
-  * *Gradient correlation* (Penney 1998), the default: the mean NCC of the
+  * *Gradient correlation* (Penney 1998), the default (of the section, the
+    MCP tool and the workflow step; `reg2d3d_cli` keeps NCC, its
+    `--metric gc` picks this one): the mean NCC of the
     horizontal and vertical Sobel gradients. It sees edges only, so
     scatter, the heel effect and soft-tissue changes do not pull it.
   * *Normalised cross-correlation*.

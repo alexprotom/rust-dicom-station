@@ -213,6 +213,16 @@ jobs:
         run: |
           echo "::notice::IOS_CERTIFICATE_BASE64 / IOS_PROVISIONING_PROFILE_BASE64 are not set - the .ipa is signed ad hoc and installs through a re-signing tool (docs/ios.md#installing)."
 
+      # In a release, the licences of every crate the package links
+      # (release.yml's `notices` job), which the build copies in. There is
+      # no such artifact in any other run, hence the step may fail.
+      - name: Download the third-party notices
+        continue-on-error: true
+        uses: actions/download-artifact@v5
+        with:
+          name: third-party-notices
+          path: .
+
       - name: Build the .ipa
         shell: bash
         # Through bash, so a checkout that lost the executable bit (a commit

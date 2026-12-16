@@ -16,7 +16,7 @@ re-implementation of [SegVol](https://github.com/BAAI-DCAI/SegVol)
 
 The **💬 Prompt segmentation** section of the *Structure auto tools* module
 (*Modules ▶ Structure auto tools*, right panel, F10; the workspace is the
-module's **Workspace A / B** row; the four sections share one layout, see
+module's **Workspace A / B** row; the five sections share one layout, see
 [architecture.md](architecture.md#the-tool-windows-and-the-modules)). It
 reports each result on its last line.
 

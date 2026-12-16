@@ -220,6 +220,45 @@ pub struct Medsam2Done {
     pub result: Medsam2Result,
 }
 
+/// What a run is prompted with, as the panel hands it to the worker.
+enum JobPrompt {
+    /// Box corners and clicks, already in the prepared stack's pixels.
+    Points(EnginePrompt),
+    /// A segment already drawn, on the volume's grid: read on the prompted
+    /// slice once the stack is prepared.
+    Drawn { mask: Vec<u8>, name: String },
+    /// An RT structure already drawn, filled onto the volume's grid on the
+    /// worker (a whole structure set's worth of scanline filling is not
+    /// work for the frame that clicked).
+    Structure {
+        roi: Box<crate::rtstruct::Roi>,
+        name: String,
+    },
+}
+
+/// The prompt a drawn contour makes: its prompted slice, the engine's mask.
+/// An empty slice is an error that says where to look instead.
+fn drawn_prompt(
+    prepared: &Prepared,
+    volume: &Volume,
+    mask: &[u8],
+    slice: usize,
+    name: &str,
+) -> anyhow::Result<EnginePrompt> {
+    let [nx, ny, nz] = volume.dims;
+    anyhow::ensure!(
+        mask.len() == nx * ny * nz,
+        "{name} is not on this image's grid"
+    );
+    let on = prepared.slice_from_volume_mask(mask, volume, slice);
+    if !on.iter().any(|v| *v != 0) {
+        anyhow::bail!(
+            "{name} has nothing on the slice on display: scroll to a slice where it is drawn"
+        );
+    }
+    Ok(EnginePrompt::Mask(on))
+}
+
 /// Everything a run needs, snapshotted from the panel when it starts.
 struct Medsam2Request {
     /// The network a previous run loaded, or where this one files its own.
@@ -235,7 +274,7 @@ struct Medsam2Request {
     models_dir: PathBuf,
     request: Request,
     slice: usize,
-    prompt: EnginePrompt,
+    prompt: JobPrompt,
     cfg: Config,
 }
 
@@ -273,11 +312,25 @@ fn run_job(req: Medsam2Request, progress: &Progress) -> anyhow::Result<Medsam2Do
     }
     progress.set_device(engine.device().to_string());
 
+    // A drawn contour becomes a mask prompt on the prepared slice.
+    let prompt = match req.prompt {
+        JobPrompt::Points(p) => p,
+        JobPrompt::Drawn { mask, name } => {
+            drawn_prompt(&prepared, &volume, &mask, req.slice, &name)?
+        }
+        JobPrompt::Structure { roi, name } => {
+            progress.set("Filling the structure");
+            let mask = crate::segmentation::rasterize_roi(&volume.grid(), &roi)
+                .ok_or_else(|| anyhow::anyhow!("{name} has no contours to fill"))?;
+            drawn_prompt(&prepared, &volume, &mask, req.slice, &name)?
+        }
+    };
+
     let started = std::time::Instant::now();
     let result = match req.request {
         Request::Preview => {
             progress.set("Segmenting this slice");
-            let slice_mask = engine.preview(&prepared, req.slice, &req.prompt, &req.cfg)?;
+            let slice_mask = engine.preview(&prepared, req.slice, &prompt, &req.cfg)?;
             let voxels = crate::morphology::count_set(&slice_mask) as u64;
             // One slice, on the volume's grid, so the viewer can draw it with
             // everything else.
@@ -292,14 +345,8 @@ fn run_job(req: Medsam2Request, progress: &Progress) -> anyhow::Result<Medsam2Do
             }
         }
         Request::Propagate => {
-            let (mask, seg) = engine.propagate_to_volume(
-                &prepared,
-                &volume,
-                req.slice,
-                &req.prompt,
-                &req.cfg,
-                progress,
-            )?;
+            let (mask, seg) = engine
+                .propagate_to_volume(&prepared, &volume, req.slice, &prompt, &req.cfg, progress)?;
             Medsam2Result {
                 mask,
                 voxels: seg.voxels,
@@ -330,10 +377,43 @@ pub(super) enum WindowSource {
     Preset(usize),
 }
 
+/// What a run starts from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PromptFrom {
+    /// The box drawn in the view, with its include / exclude clicks.
+    Box,
+    /// A structure or segment already drawn, on the slice on display: its
+    /// outline there is the mask prompt the engine propagates.
+    Drawn,
+}
+
+/// The drawn contour a run starts from, by kind and name: the lists it is
+/// picked from change under it (a structure renamed, a segment added),
+/// and a name found again is the safer reference.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) enum DrawnSource {
+    /// An RT structure of the workspace's active structure set.
+    Structure(String),
+    /// A segment of one of the workspace's segmentations.
+    Segment(String),
+}
+
+impl DrawnSource {
+    pub(super) fn name(&self) -> &str {
+        match self {
+            DrawnSource::Structure(n) | DrawnSource::Segment(n) => n,
+        }
+    }
+}
+
 /// Everything the panel owns.
 pub(super) struct Medsam2State {
     pub open: bool,
     pub slot: usize,
+    /// The box or a contour already drawn.
+    pub from: PromptFrom,
+    /// The contour picked for [`PromptFrom::Drawn`].
+    pub drawn: Option<DrawnSource>,
     pub tool: BoxTool,
     pub prompt: Option<BoxPrompt>,
     /// The loaded network, kept across runs and studies (for as long as the
@@ -371,6 +451,8 @@ impl Default for Medsam2State {
         Medsam2State {
             open: false,
             slot: 0,
+            from: PromptFrom::Box,
+            drawn: None,
             tool: BoxTool::Draw,
             prompt: None,
             engine: Arc::default(),
@@ -444,20 +526,22 @@ impl Medsam2State {
     /// prepared stack's own indices.
     fn prepared_range(&self, vol: &Volume, plane: ViewPlane) -> Option<(usize, usize)> {
         let (a, b) = self.range?;
-        let to_index = |s: usize| -> usize {
-            let v = vol.plane_pixel_to_voxel(plane, s, 0.0, 0.0);
-            preprocess::volume_index_to_prepared(
-                vol,
-                [
-                    (v[0].max(0.0) as usize).min(vol.dims[0] - 1),
-                    (v[1].max(0.0) as usize).min(vol.dims[1] - 1),
-                    (v[2].max(0.0) as usize).min(vol.dims[2] - 1),
-                ],
-            )[0]
-        };
-        let (x, y) = (to_index(a), to_index(b));
+        let (x, y) = (prepared_slice(vol, plane, a), prepared_slice(vol, plane, b));
         Some((x.min(y), x.max(y)))
     }
+}
+
+/// A slice number of the drawing view as the prepared stack's own index.
+fn prepared_slice(vol: &Volume, plane: ViewPlane, s: usize) -> usize {
+    let v = vol.plane_pixel_to_voxel(plane, s, 0.0, 0.0);
+    preprocess::volume_index_to_prepared(
+        vol,
+        [
+            (v[0].max(0.0) as usize).min(vol.dims[0] - 1),
+            (v[1].max(0.0) as usize).min(vol.dims[1] - 1),
+            (v[2].max(0.0) as usize).min(vol.dims[2] - 1),
+        ],
+    )[0]
 }
 
 /// Which of the three views the stack is sliced along - the one a prompt has
@@ -504,9 +588,12 @@ impl ViewerApp {
     }
 
     /// Is this the viewport the prompt belongs to? The box is drawn on screen
-    /// whenever the panel is open, including while a run is in flight.
+    /// whenever the panel is open with a box as its prompt, including while a
+    /// run is in flight; started from a drawn contour, the views are left to
+    /// the other tools.
     pub(super) fn medsam2_showing_in(&self, slot: usize, plane: ViewPlane) -> bool {
         self.medsam2.open
+            && self.medsam2.from == PromptFrom::Box
             && self.medsam2.slot == slot
             && self.slots[slot].has_volume()
             && self.slots[slot]
@@ -607,12 +694,50 @@ impl ViewerApp {
         let cached = self.medsam2.cached(&key);
         let plane = drawing_plane(&study.volume);
         // The box maps to slice and pixel numbers without a prepared stack,
-        // so nothing expensive happens on this thread.
-        let Some((slice, prompt)) = self.medsam2.engine_prompt(&study.volume) else {
-            self.error = Some(
-                format!("Draw a box in the {} view first - drag around the structure on a slice where it is clear.", plane_name(plane)),
-            );
-            return;
+        // so nothing expensive happens on this thread; a drawn contour is
+        // only looked up here, and read on its slice by the worker.
+        let (slice, prompt) = match self.medsam2.from {
+            PromptFrom::Box => {
+                let Some((slice, prompt)) = self.medsam2.engine_prompt(&study.volume) else {
+                    self.error = Some(format!(
+                        "Draw a box in the {} view first - drag around the structure on a slice where it is clear.",
+                        plane_name(plane)
+                    ));
+                    return;
+                };
+                (slice, JobPrompt::Points(prompt))
+            }
+            PromptFrom::Drawn => {
+                let current = self.slots[slot].views[super::plane_index(plane)].slice;
+                let slice = prepared_slice(&study.volume, plane, current);
+                let found = match &self.medsam2.drawn {
+                    Some(DrawnSource::Structure(n)) => self.slots[slot]
+                        .active_structures()
+                        .and_then(|ss| ss.rois.iter().find(|r| &r.name == n))
+                        .map(|roi| JobPrompt::Structure {
+                            roi: Box::new(roi.clone()),
+                            name: n.clone(),
+                        }),
+                    Some(DrawnSource::Segment(n)) => self.slots[slot]
+                        .segs()
+                        .iter()
+                        .find(|s| &s.name == n && s.count > 0)
+                        .map(|s| JobPrompt::Drawn {
+                            mask: s.mask.clone(),
+                            name: n.clone(),
+                        }),
+                    None => None,
+                };
+                let Some(prompt) = found else {
+                    self.error = Some(
+                        "Pick the structure or segment to start from first - one drawn on \
+                         the slice on display."
+                            .to_string(),
+                    );
+                    return;
+                };
+                (slice, prompt)
+            }
         };
         let mut cfg = self.medsam2.cfg;
         cfg.range = self.medsam2.prepared_range(&study.volume, plane);
@@ -675,9 +800,17 @@ impl ViewerApp {
         let r = &r;
         if r.voxels == 0 {
             self.medsam2.status = Some(
-                "Nothing found inside the box. Try a tighter box, an include click, \
-                 or a different window."
-                    .to_string(),
+                match self.medsam2.from {
+                    PromptFrom::Box => {
+                        "Nothing found inside the box. Try a tighter box, an include click, \
+                         or a different window."
+                    }
+                    PromptFrom::Drawn => {
+                        "Nothing found from that contour. Try another slice or a different \
+                         window."
+                    }
+                }
+                .to_string(),
             );
             return;
         }
@@ -748,47 +881,139 @@ impl ViewerApp {
         let mut browse = false;
 
         ui.label(format!(
-            "Follows a structure boxed on one slice through the stack with MedSAM2 or \
+            "Follows a structure marked on one slice through the stack with MedSAM2 or \
              Efficient MedSAM2, re-implemented natively in Rust. Drag a box around it in the {} view, on a \
              slice where it is clear; the box stays - drag its corners to resize, its \
-             middle to move it.",
+             middle to move it. Or start from a structure or segment already drawn \
+             there.",
             plane_name(plane)
         ));
         ui.separator();
 
         // ---- the prompt ------------------------------------------
         ui.horizontal_wrapped(|ui| {
-            ui.label("Draw:");
-            ui.selectable_value(&mut self.medsam2.tool, BoxTool::Draw, "⬚ Box")
-                .on_hover_text("Draw or adjust the box");
-            ui.selectable_value(&mut self.medsam2.tool, BoxTool::Include, "➕ Include")
-                .on_hover_text("Click a spot to include");
-            ui.selectable_value(&mut self.medsam2.tool, BoxTool::Exclude, "➖ Exclude")
-                .on_hover_text("Click a spot to exclude");
-            if ui.button("Clear").clicked() {
-                clear = true;
-            }
+            ui.label("Start from:");
+            ui.selectable_value(&mut self.medsam2.from, PromptFrom::Box, "a box")
+                .on_hover_text("A box drawn in the view, with include and exclude clicks");
+            ui.selectable_value(&mut self.medsam2.from, PromptFrom::Drawn, "a drawn contour")
+                .on_hover_text(
+                    "A structure or segment already drawn: its outline on the slice on \
+                     display is the prompt, followed through the stack",
+                );
         });
-        match &self.medsam2.prompt {
-            Some(b) => {
-                let (lo, hi) = b.rect();
-                ui.weak(format!(
-                    "Box on slice {} - {:.0} x {:.0} px, {} click(s)",
-                    b.slice + 1,
-                    hi[0] - lo[0],
-                    hi[1] - lo[1],
-                    b.points.len()
-                ));
+        let has_prompt = match self.medsam2.from {
+            PromptFrom::Box => self.medsam2.prompt.is_some(),
+            PromptFrom::Drawn => self.medsam2.drawn.is_some(),
+        };
+        if self.medsam2.from == PromptFrom::Box {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Draw:");
+                ui.selectable_value(&mut self.medsam2.tool, BoxTool::Draw, "⬚ Box")
+                    .on_hover_text("Draw or adjust the box");
+                ui.selectable_value(&mut self.medsam2.tool, BoxTool::Include, "➕ Include")
+                    .on_hover_text("Click a spot to include");
+                ui.selectable_value(&mut self.medsam2.tool, BoxTool::Exclude, "➖ Exclude")
+                    .on_hover_text("Click a spot to exclude");
+                if ui.button("Clear").clicked() {
+                    clear = true;
+                }
+            });
+            match &self.medsam2.prompt {
+                Some(b) => {
+                    let (lo, hi) = b.rect();
+                    ui.weak(format!(
+                        "Box on slice {} - {:.0} x {:.0} px, {} click(s)",
+                        b.slice + 1,
+                        hi[0] - lo[0],
+                        hi[1] - lo[1],
+                        b.points.len()
+                    ));
+                }
+                None => {
+                    ui.weak("No box yet.");
+                }
             }
-            None => {
-                ui.weak("No box yet.");
+        } else {
+            // The structures of the active set and the segments with
+            // something in them, by name.
+            let structures: Vec<String> = self.slots[slot]
+                .active_structures()
+                .map(|ss| {
+                    ss.rois
+                        .iter()
+                        .filter(|r| r.contours.iter().any(|c| c.points.len() >= 3))
+                        .map(|r| r.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let segments: Vec<String> = self.slots[slot]
+                .segs()
+                .iter()
+                .filter(|s| s.count > 0)
+                .map(|s| s.name.clone())
+                .collect();
+            let before = self.medsam2.drawn.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Contour:");
+                let shown = self
+                    .medsam2
+                    .drawn
+                    .as_ref()
+                    .map(|d| d.name().to_string())
+                    .unwrap_or_else(|| "pick one".to_string());
+                egui::ComboBox::from_id_salt("medsam2_drawn")
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        if !structures.is_empty() {
+                            ui.weak("RT structures");
+                        }
+                        for n in &structures {
+                            ui.selectable_value(
+                                &mut self.medsam2.drawn,
+                                Some(DrawnSource::Structure(n.clone())),
+                                n,
+                            );
+                        }
+                        if !segments.is_empty() {
+                            ui.weak("Segments");
+                        }
+                        for n in &segments {
+                            ui.selectable_value(
+                                &mut self.medsam2.drawn,
+                                Some(DrawnSource::Segment(n.clone())),
+                                n,
+                            );
+                        }
+                        if structures.is_empty() && segments.is_empty() {
+                            ui.weak("Nothing drawn in this workspace yet");
+                        }
+                    })
+                    .response
+                    .on_hover_text("The structure or segment to start from");
+            });
+            if self.medsam2.drawn != before {
+                if let Some(d) = &self.medsam2.drawn {
+                    // The result is a new segmentation named after it.
+                    self.medsam2.name = format!("{} (propagated)", d.name());
+                }
+                self.medsam2.target_seg = None;
+                self.medsam2.base_mask = None;
+                self.medsam2.dirty = true;
             }
+            ui.weak(match &self.medsam2.drawn {
+                Some(_) => format!(
+                    "Its outline on slice {} (the slice on display) is the prompt; scroll to \
+                     another slice to start from that one.",
+                    current + 1
+                ),
+                None => "Nothing picked yet.".to_string(),
+            });
         }
 
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    !running && self.medsam2.prompt.is_some(),
+                    !running && has_prompt,
                     egui::Button::new("👁 Preview this slice"),
                 )
                 .on_hover_text("Segment this slice only")
@@ -909,10 +1134,7 @@ impl ViewerApp {
             None => {
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(
-                            self.medsam2.prompt.is_some(),
-                            egui::Button::new("▶ Propagate"),
-                        )
+                        .add_enabled(has_prompt, egui::Button::new("▶ Propagate"))
                         .on_hover_text("Propagate through the range")
                         .clicked()
                     {
@@ -1152,5 +1374,49 @@ mod tests {
             ..Default::default()
         };
         assert!(state.engine_prompt(&vol).is_none());
+    }
+
+    /// A contour already drawn is read on the slice on display, in the
+    /// stack's own orientation: a flipped study's slice 4 is the stack's 5,
+    /// and the mask comes back there pixel for pixel. A slice with nothing
+    /// on it is refused with a message that says so.
+    #[test]
+    fn a_drawn_contour_is_the_mask_prompt_of_the_slice_on_display() {
+        let vol = study(true);
+        let [nx, ny, nz] = vol.dims;
+        // A 6 x 4 rectangle on voxel slice 4 (k = 4), nothing elsewhere.
+        let mut mask = vec![0u8; nx * ny * nz];
+        for j in 10..14 {
+            for i in 20..26 {
+                mask[4 * nx * ny + j * nx + i] = 1;
+            }
+        }
+        let prepared = Prepared::prepare(&vol, Window::new(-100.0, 300.0));
+        let shown = vol.plane_slice_count(ViewPlane::Axial);
+        // The view slice whose voxels are slice k = 4.
+        let view = (0..shown)
+            .find(|&s| {
+                vol.plane_pixel_to_voxel(ViewPlane::Axial, s, 0.0, 0.0)[2].round() as usize == 4
+            })
+            .expect("a view slice through k = 4");
+        let slice = prepared_slice(&vol, ViewPlane::Axial, view);
+        assert_eq!(slice, 5, "the stack reads the flipped study the other way");
+        let EnginePrompt::Mask(on) = drawn_prompt(&prepared, &vol, &mask, slice, "GTV").unwrap()
+        else {
+            panic!("not a mask prompt");
+        };
+        assert_eq!(on.len(), prepared.dims[1] * prepared.dims[2]);
+        assert_eq!(on.iter().filter(|v| **v != 0).count(), 24);
+        // The neighbouring slice has nothing: refused, and told where to look.
+        let err = drawn_prompt(&prepared, &vol, &mask, slice + 1, "GTV")
+            .err()
+            .expect("an empty slice is not a prompt")
+            .to_string();
+        assert!(
+            err.contains("GTV has nothing on the slice on display"),
+            "{err}"
+        );
+        // A mask of another grid is refused rather than read wrong.
+        assert!(drawn_prompt(&prepared, &vol, &mask[1..], slice, "GTV").is_err());
     }
 }

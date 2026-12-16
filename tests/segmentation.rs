@@ -230,6 +230,29 @@ fn mask_meshes_into_a_sphere_surface() {
     for t in &tris {
         assert!(t.iter().all(|&i| (i as usize) < verts.len()));
     }
+    // Every triangle is wound counter-clockwise seen from outside: its
+    // normal points away from the centre (the grid is not mirrored).
+    let inward = tris
+        .iter()
+        .filter(|t| {
+            let [a, b, c] = t.map(|i| verts[i as usize]);
+            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let n = [
+                u[1] * w[2] - u[2] * w[1],
+                u[2] * w[0] - u[0] * w[2],
+                u[0] * w[1] - u[1] * w[0],
+            ];
+            let d = [a[0] - 20.0, a[1] - 20.0, a[2] - 24.0];
+            n[0] * d[0] + n[1] * d[1] + n[2] * d[2] <= 0.0
+        })
+        .count();
+    assert_eq!(
+        inward,
+        0,
+        "{inward} of {} triangles face inward",
+        tris.len()
+    );
 }
 
 #[test]
@@ -344,4 +367,94 @@ fn a_generation_names_one_state_of_one_mask() {
     assert_ne!(a2.gen, b2.gen, "copies edited apart are told apart");
     assert_ne!(a2.gen, a.gen);
     assert_ne!(b2.gen, a.gen);
+}
+
+/// Signed volume (mm³) of the binary STL at `path`, and its vertices.
+fn stl_volume(path: &std::path::Path) -> (f64, Vec<[f64; 3]>) {
+    let b = std::fs::read(path).unwrap();
+    assert_eq!(&b[..9], b"SPACE=LPS", "the file says it is in LPS");
+    let n = u32::from_le_bytes(b[80..84].try_into().unwrap()) as usize;
+    assert_eq!(b.len(), 84 + 50 * n);
+    let f = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as f64;
+    let mut six = 0.0;
+    let mut verts = Vec::new();
+    for t in 0..n {
+        let o = 84 + 50 * t + 12;
+        let p: Vec<[f64; 3]> = (0..3)
+            .map(|k| [f(o + 12 * k), f(o + 12 * k + 4), f(o + 12 * k + 8)])
+            .collect();
+        let (a, b, c) = (p[0], p[1], p[2]);
+        six += a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+            + a[2] * (b[0] * c[1] - b[1] * c[0]);
+        verts.extend(p);
+    }
+    (six / 6.0, verts)
+}
+
+/// Structures and segments leave as surfaces in patient millimetres: a
+/// painted ball written as STL encloses what its voxels cover (less what
+/// three smoothing passes take off a 12 mm ball), centred where it was
+/// painted (voxel (24, 24, 12) at 1 x 1 x 2 mm: (24, 24, 24) mm), turned
+/// outward; the same mask traced into an RT structure gives the same
+/// surface; OBJ and USD carry it too.
+#[test]
+fn surfaces_leave_as_stl_obj_and_usd_in_patient_millimetres() {
+    use rust_dicom_station::rtstruct::StructureSet;
+    use rust_dicom_station::surface_export::{self, Format};
+    let vol = test_volume([48, 48, 24], 0);
+    let mut seg = Segmentation::new("ball".into(), [0, 200, 0], vol.dims);
+    let c = [24.0, 24.0, 12.0];
+    seg.paint_capsule(&vol, c, c, 12.0, false, None);
+    let voxels_mm3 = seg.volume_cm3(vol.spacing) * 1000.0;
+    let dir = std::env::temp_dir().join(format!("rds-surfaces-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let from_seg = surface_export::of_segments(&[&seg], &vol);
+    assert_eq!(from_seg.len(), 1);
+    let files = surface_export::write(Format::Stl, &from_seg, &dir.join("seg")).unwrap();
+    let (mm3, verts) = stl_volume(&files[0]);
+    assert!(
+        (0.85..1.02).contains(&(mm3 / voxels_mm3)),
+        "the surface encloses {mm3:.0} mm³, the voxels {voxels_mm3:.0}"
+    );
+    let n = verts.len() as f64;
+    let centre: Vec<f64> = (0..3)
+        .map(|a| verts.iter().map(|v| v[a]).sum::<f64>() / n)
+        .collect();
+    for (a, want) in [24.0, 24.0, 24.0].iter().enumerate() {
+        assert!((centre[a] - want).abs() < 0.5, "centred at {centre:?}");
+    }
+
+    // Traced into contours and meshed from them: the same ball.
+    let mut roi = segmentation::mask_to_roi(&seg, &vol.grid(), 1);
+    roi.name = "BALL".into();
+    let ss = StructureSet {
+        label: "test".into(),
+        frame_of_reference_uid: "1.2.3".into(),
+        sop_instance_uid: String::new(),
+        series_instance_uid: String::new(),
+        study_uid: String::new(),
+        referenced_series_uid: String::new(),
+        file_name: String::new(),
+        locked: false,
+        rois: vec![roi],
+    };
+    let from_roi = surface_export::of_structures(&ss, &|_, _| true);
+    assert_eq!(from_roi.len(), 1);
+    let files = surface_export::write(Format::Stl, &from_roi, &dir.join("roi")).unwrap();
+    assert!(files[0].ends_with("BALL.stl"));
+    let (roi_mm3, _) = stl_volume(&files[0]);
+    assert!(
+        (0.85..1.15).contains(&(roi_mm3 / voxels_mm3)),
+        "from contours {roi_mm3:.0} mm³, the voxels {voxels_mm3:.0}"
+    );
+
+    let both: Vec<_> = from_seg.into_iter().chain(from_roi).collect();
+    let obj = surface_export::write(Format::Obj, &both, &dir.join("scene")).unwrap();
+    let text = std::fs::read_to_string(&obj[0]).unwrap();
+    assert!(text.contains("o ball") && text.contains("o BALL_2") || text.contains("o BALL"));
+    let usd = surface_export::write(Format::Usd, &both, &dir.join("scene")).unwrap();
+    let text = std::fs::read_to_string(&usd[0]).unwrap();
+    assert!(text.contains("def Mesh \"ball\"") && text.contains("string dicomName = \"BALL\""));
+    let _ = std::fs::remove_dir_all(&dir);
 }

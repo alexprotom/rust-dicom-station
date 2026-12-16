@@ -73,7 +73,8 @@ rust-dicom-station
 │   ├── Tool windows (one shared skeleton; each its own window of the
 │   │   operating system), for what is about files and folders rather than
 │   │   the images on screen: the workflow editor, PACS, model manager,
-│   │   export, save image, anonymizer, generator, test-data download
+│   │   export, save image, anonymizer, generator, test-data download,
+│   │   and the posture model (a model workspace of its own)
 │   ├── Data tree operations: rename every level; Shift-click ranges; copy / move /
 │   │   remove / export the ticked items; create / connect / copy / move / remove
 │   │   structure sets and segmentation series; move single structures / segments
@@ -84,7 +85,7 @@ rust-dicom-station
 │   │   last run and independent rows side by side
 │   ├── Background jobs: one progress handle, one poll loop
 │   ├── Settings: theme, model folder, archive folder, optional modules,
-│   │   detached windows (viewer_settings.txt in the config folder)
+│   │   row layouts (viewer_settings.txt in the config folder)
 │   └── Theme: dark / light / system, accent colors
 │
 ├── DICOM
@@ -92,7 +93,7 @@ rust-dicom-station
 │   │   series tree, merging; a selection that reconstructs no volume (RT images,
 │   │   a structure set, a plan) loads as an ordinary workspace with an empty
 │   │   volume, and unpositioned image series open as single images
-│   │   ├── Volumes: CT, MR, PT, NM, US, OT (parallel decode, compressed syntaxes)
+│   │   ├── Volumes: CT, MR, PT, NM, US, OT (parallel decode; JPEG, RLE, deflate, JPEG 2000 and HTJ2K; no JPEG-LS)
 │   │   ├── Planar images: DX, CR, RTIMAGE, MG, XA, RF, PX
 │   │   ├── Additional objects: Secondary Capture (whatever Modality it
 │   │   │   claims) and any unpositioned image of another modality; RGB
@@ -103,11 +104,14 @@ rust-dicom-station
 │   ├── RT objects: RTSTRUCT, SEG (binary / fractional, read and written), RTDOSE,
 │   │   RTPLAN / RT Ion Plan, RTIMAGE, REG (matrices and deformable grids, applied
 │   │   as the active registration, written back out), RT (Ion) Treatment Record
-│   ├── Export: CT + RTSTRUCT + SEG + RTDOSE + RTPLAN with an editable tag table
+│   ├── Export: CT + RTSTRUCT + SEG + RTDOSE + RTPLAN with an editable tag table;
+│   │   structures as surfaces: STL, OBJ, OpenUSD (a 4D group animated)
 │   ├── Anonymizer: scan, review every identifying tag, rewrite with a UID remap
-│   ├── Patient archive: a local store filed patient ▶ study ▶ instance with text
-│   │   sidecars; import with dedupe, listing without opening a file, loading into
-│   │   a workspace, derived objects (RTSTRUCT, SEG) sent back under the original UIDs
+│   ├── Patient archive: one or more storage folders filed patient ▶ study ▶
+│   │   instance under one catalog (rds-pacs-catalog.json: every file read once,
+│   │   cohorts and names kept there); import with dedupe, listing without
+│   │   opening a file, loading into a workspace, derived objects (RTSTRUCT,
+│   │   SEG) sent back under the original UIDs
 │   └── PACS server (optional, rds-pacs): the archive served over HTTPS with a
 │       pinned self-signed certificate, pairing codes, roles and hashed tokens;
 │       every build a client: a mirror per server with an outbox and two-way
@@ -179,7 +183,7 @@ rust-dicom-station
 │       drawn in every view, one object refined prompt by prompt
 │
 ├── Neural-network infrastructure (shared by every engine)
-│   ├── Model folder: <data folder>/models/<engine>/ (nine engine folders),
+│   ├── Model folder: <data folder>/models/<engine>/ (twelve engine folders),
 │   │   legacy migration; the model manager's inventory (state, size, download /
 │   │   update / remove / free)
 │   ├── Weights: download (rustls), torch pickle reader, safetensors cache, conversion
@@ -196,9 +200,9 @@ rust-dicom-station
 │   ├── Render: window / level, dose colorwash, marching-squares isodose, contour ∩ plane
 │   └── Progress: message, fraction, device, cancel, phase window
 │
-├── Tests: 27 integration suites + in-module unit tests, synthetic phantom, reference dumps
+├── Tests: 36 integration suites + in-module unit tests, synthetic phantom, reference dumps
 ├── Examples: headless CLIs and probes for the engines (shared examples/common)
-├── Tools: the two PyTorch scripts that produce the MedSAM2 reference fixtures
+├── Fixtures: examples/gen_ops_fixtures.rs and the f64 reference kernels of tests/common/ops_ref.rs
 ├── Installer: Windows setup (shortcuts, VC++ runtime, optional weight prefetch, uninstall,
 │   in-place update of an existing installation, update to the newest release, winget)
 └── CI: fmt, clippy -D warnings, tests on Linux + Windows + macOS, CPU-only build; every
@@ -953,6 +957,9 @@ src/
     server.rs         the rmcp glue: transport, progress, cancellation, _async jobs
   mesh3d.rs         contour / mask ▶ surface meshes (scanline fill, surface
                     nets, Laplacian smoothing)                                   Seg
+  surface_export.rs the structures as surfaces for other programs: binary STL,
+                    OBJ + MTL, OpenUSD .usda (a 4D group as time samples);
+                    patient LPS mm, Slicer's SPACE=LPS tag, outward winding
 
 crates/            the workspace's library crates; lib.rs re-exports their
                    modules under the paths they had in src/ (crate::volume,
@@ -1292,7 +1299,7 @@ shared `Compute` and `Model folder` rows, the licence line, `▶ Segment` /
 `▶ Propagate` / `▶ Contour`, status); rows a tool has no use for are not
 shown; and results land the same way, a run that finishes after its
 workspace was replaced being discarded with the same message. Since
-2026-09-07 they are not windows but the four sections of the **Structure
+2026-09-07 they are not windows but the five sections of the **Structure
 auto tools** module (`app/auto_tools.rs`), under one workspace row; the
 auto-segmentation *results* list, which appears once per run, is the
 *Results* fold at the end of the auto-segmentation section (`dialogs.rs`):
@@ -1507,7 +1514,7 @@ cargo feature `pacs-server` (off by default) adds `axum`, `axum-server`
 
 ## Testing
 
-Twenty-eight integration suites plus in-module unit tests run against the same
+Thirty-six integration suites (six of them behind the `mcp` or `pacs-server` feature) plus in-module unit tests run against the same
 code paths the GUI uses, with no external data or tooling: the analytic
 phantom round trip (**synthetic_study**), simulate → export → reload
 (**simulate_export**), rigid and B-spline recovery of known transforms

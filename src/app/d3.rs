@@ -248,7 +248,7 @@ struct D3PaneActions {
 /// be told which parts of it belong to the buttons.
 struct D3PaneBar {
     maximize: egui::Rect,
-    /// Out of the row, shown folded or not.
+    /// Out of the row; only while unfolded.
     close: egui::Rect,
     /// The arrow that folds the rest of the bar away.
     fold: egui::Rect,
@@ -270,6 +270,24 @@ struct D3PaneBar {
     phases: bool,
     /// Is the pointer on any of it?
     over: bool,
+}
+
+/// What the active registration offers a scene, on a line of its own under
+/// the scene's other controls.
+struct D3RegRow {
+    /// The workspace whose structures can be carried into this scene
+    /// through the registration ([`ViewerApp::d3_registered_partner`]).
+    partner: Option<usize>,
+    /// The scene shows the registration's fixed image, so its field can be
+    /// drawn as arrows.
+    field: bool,
+}
+
+impl D3RegRow {
+    /// Is there anything to put on the line?
+    fn any(&self) -> bool {
+        self.partner.is_some() || self.field
+    }
 }
 
 /// Put a set of structure meshes on a window.
@@ -1208,6 +1226,15 @@ impl ViewerApp {
             dose_here,
             ..
         } = self.d3_inputs(slot);
+        // What the registration lets the scene add: the other workspace's
+        // structures carried through it, and its field as arrows.
+        let reg_row = D3RegRow {
+            partner: self.d3_registered_partner(slot),
+            field: reg_here.is_some(),
+        };
+        // Lines of controls under the opacity and the toggles: the shells'
+        // own opacity while they are on, and the registration's line.
+        let extra_rows = (dose_here.is_some() && w.show_iso) as usize + reg_row.any() as usize;
         // Worked out first, drawn last: the scene fills the whole pane, so
         // it has to know which parts of it the buttons own before it reads
         // a drag, and the buttons have to be registered after it so they
@@ -1217,6 +1244,7 @@ impl ViewerApp {
             rect,
             self.fourd_phases(slot).is_some(),
             dose_here.is_some(),
+            extra_rows,
             w.show_list && !self.pane_buttons_hidden,
             self.pane_buttons_hidden,
         );
@@ -1232,7 +1260,16 @@ impl ViewerApp {
             &dose_here,
             bar.over,
         );
-        let acts = self.d3_pane_chrome(w, ui, rect, &bar, dose_here.is_some(), &names, &visible);
+        let acts = self.d3_pane_chrome(
+            w,
+            ui,
+            rect,
+            &bar,
+            dose_here.is_some(),
+            &reg_row,
+            &names,
+            &visible,
+        );
         self.d3_windows = windows;
         if acts.prepare {
             self.with_d3_window(slot, |app, w| app.start_phase_meshes(w));
@@ -1257,12 +1294,35 @@ impl ViewerApp {
         }
     }
 
+    /// The workspace whose structures a scene of `slot` can show through the
+    /// active registration: the registration's other image, when `slot`
+    /// holds one of its two and the other has a structure set to mesh.
+    fn d3_registered_partner(&self, slot: usize) -> Option<usize> {
+        let r = self.registration.as_ref()?;
+        let other = if r.fixed_slot == slot {
+            r.moving_slot
+        } else if r.moving_slot == slot {
+            r.fixed_slot
+        } else {
+            return None;
+        };
+        let has_structures = self.slots[other]
+            .study
+            .as_ref()
+            .is_some_and(|st| !st.structure_sets.is_empty());
+        (other != slot && has_structures).then_some(other)
+    }
+
     /// Lay a 3D pane's furniture out, to the millimetre a 2D pane uses.
+    ///
+    /// `extra_rows` lines of controls go under the two every scene has.
+    #[allow(clippy::too_many_arguments)]
     fn d3_pane_bar(
         ui: &egui::Ui,
         rect: egui::Rect,
         phases: bool,
         has_dose: bool,
+        extra_rows: usize,
         show_list: bool,
         folded: bool,
     ) -> D3PaneBar {
@@ -1300,12 +1360,16 @@ impl ViewerApp {
         // rather than the measurement itself: they are drawn after the
         // scene, and the scene needs to know first which part of itself
         // belongs to them.
-        let left_w = if has_dose { 230.0 } else { 170.0 };
+        let left_w = if has_dose || extra_rows > 0 {
+            230.0
+        } else {
+            170.0
+        };
         let left = egui::Rect::from_min_max(
             egui::Pos2::new(rect.left() + 6.0, bar_bottom + 4.0),
             egui::Pos2::new(
                 (rect.left() + 6.0 + left_w).min(rect.right() - 6.0),
-                bar_bottom + 48.0,
+                bar_bottom + 48.0 + 24.0 * extra_rows as f32,
             ),
         );
         // The structure list, when it is out: down the right-hand edge,
@@ -1373,6 +1437,7 @@ impl ViewerApp {
         rect: egui::Rect,
         bar: &D3PaneBar,
         has_dose: bool,
+        reg_row: &D3RegRow,
         names: &[(String, [u8; 3])],
         visible: &[bool],
     ) -> D3PaneActions {
@@ -1438,6 +1503,56 @@ impl ViewerApp {
                 ui.add_visible(busy, egui::Spinner::new().size(12.0))
                     .on_hover_text("Meshing");
             });
+            // Further lines, each only while it has something to hold.
+            let mut top = bar.left.top() + 48.0;
+            if has_dose && w.show_iso {
+                row(top, &mut |ui: &mut egui::Ui| {
+                    ui.add(
+                        egui::Slider::new(&mut w.iso_opacity, 0.05..=1.0)
+                            .text("Shells")
+                            .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
+                            .custom_parser(percent_parser)
+                            .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.5 }),
+                    )
+                    .tip("Opacity of the isodose shells");
+                    ui.add_visible(w.iso_job.is_some(), egui::Spinner::new().size(12.0))
+                        .on_hover_text("Meshing the isodose shells");
+                });
+                top += 24.0;
+            }
+            if reg_row.any() {
+                row(top, &mut |ui: &mut egui::Ui| {
+                    if let Some(other) = reg_row.partner {
+                        let name = SLOT_NAMES[other];
+                        ui.toggle_value(&mut w.show_other, format!("{name} mapped"))
+                            .on_hover_text(format!(
+                                "Workspace {name} through the registration: its structures \
+                             meshed and every vertex mapped through the recovered \
+                             transform, so both anatomies stand in this scene's frame \
+                             of reference"
+                            ));
+                        if w.show_other {
+                            ui.add(
+                                egui::Slider::new(&mut w.other_opacity, 0.1..=1.0)
+                                    .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
+                                    .custom_parser(percent_parser)
+                                    .handle_shape(egui::style::HandleShape::Rect {
+                                        aspect_ratio: 0.5,
+                                    }),
+                            )
+                            .tip(format!("Opacity of workspace {name}'s structures"));
+                        }
+                        ui.add_visible(w.other_job.is_some(), egui::Spinner::new().size(12.0))
+                            .on_hover_text("Mapping the other workspace");
+                    }
+                    if reg_row.field {
+                        ui.toggle_value(&mut w.show_field, "Field").on_hover_text(
+                            "The deformation field as arrows, from where the anatomy is \
+                             to where the registration sends it, coloured by magnitude",
+                        );
+                    }
+                });
+            }
         }
 
         let (pointer_pos, any_click) =
@@ -1953,8 +2068,11 @@ impl ViewerApp {
                     painter.circle_filled(pb, 1.6, col);
                     drawn += 1;
                 }
+                // A line above the scene's own count and in the other corner
+                // (the orientation cube sits over that one): a pane a third
+                // of a row wide has no room for both on one line.
                 painter.text(
-                    rect.right_bottom() + Vec2::new(-6.0, -6.0),
+                    rect.right_bottom() + Vec2::new(-6.0, -22.0),
                     Align2::RIGHT_BOTTOM,
                     format!("{drawn} field arrows · {method} · max {max:.1} mm"),
                     FontId::proportional(11.0),

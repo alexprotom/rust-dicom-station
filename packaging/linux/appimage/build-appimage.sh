@@ -67,6 +67,12 @@ cp "$built/rds-pacs" "$appdir/usr/bin/rds-pacs"
 cp "$root/assets/rust-dicom-station.png" \
    "$appdir/usr/share/icons/hicolor/256x256/apps/rust-dicom-station.png"
 cp "$here/rust-dicom-station.desktop" "$appdir/usr/share/applications/"
+# The licence, and the licences of the crates linked in when the release
+# made them (packaging/notices/; absent from a local build).
+mkdir -p "$appdir/usr/share/doc/rust-dicom-station"
+for f in LICENSE.txt THIRD-PARTY-NOTICES.txt; do
+    if [ -f "$root/$f" ]; then cp "$root/$f" "$appdir/usr/share/doc/rust-dicom-station/"; fi
+done
 
 # The AppRun is copied in and also named to linuxdeploy explicitly below,
 # rather than left to its "keep whatever is in the AppDir" behaviour: what

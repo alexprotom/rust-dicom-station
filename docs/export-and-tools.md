@@ -1,10 +1,11 @@
-# DICOM export, pictures of the views, model manager, anonymizer and test data
+# DICOM export, structures as surfaces, pictures of the views, model manager, anonymizer and test data
 
-The *Tools* menu also holds the three segmentation engines - see
-[auto-segmentation.md](auto-segmentation.md), [segvol.md](segvol.md) and
-[medsam2.md](medsam2.md) - plus structure [propagation](propagation.md),
-[DRR generation](drr.md) and the local [patient archive](pacs.md), which have
-their own documents. Export writes a folder; the archive writes into the
+The segmentation engines ([auto-segmentation.md](auto-segmentation.md),
+[segvol.md](segvol.md), [medsam2.md](medsam2.md)), structure
+[propagation](propagation.md) and [DRR generation](drr.md) are modules
+(sections of the right panel); the *Tools* menu holds the local
+[patient archive](pacs.md), the posture model and the tools below. Each has
+its own document. Export writes a folder; the archive writes into the
 application's own store, with the same DICOM writer underneath - see
 [pacs.md](pacs.md) for when to reach for which.
 
@@ -19,6 +20,7 @@ Everything that writes something out is in the **Save** menu of the menu bar
 | 📤 Save to the PACS ▸ | a workspace's new structure sets and segmentations into this station's PACS ([pacs.md](pacs.md)) |
 | 💾 Save image | a picture of the screen: a row, all rows, or one pane ([below](#saving-a-picture-of-the-views)) |
 | ⛶ Image of one pane ▸ | the same dialog, on the pane picked |
+| ◎ Structures as surfaces ▸ | the structures and segments on show as STL, OBJ or OpenUSD, and a 4D group's phases as one animated OpenUSD layer ([below](#structures-as-surfaces)) |
 | ◌ 2D contours as presentation state ▸ | a planar structure set as a GSPS ([planar-2d.md](planar-2d.md)) |
 | 🖊 Planar image with contours burned in ▸ | a planar image with its 2D contours drawn into its pixels ([below](#2d-contours-burned-in)) |
 
@@ -194,6 +196,55 @@ is why it goes beside the image and its presentation state, never instead of
 them. Read back here, it lands under *Additional*. The plans the MCP server
 and the workflows build leave it off, so what they write is unchanged.
 
+## Structures as surfaces
+
+*Save ▸ ◎ Structures as surfaces* writes a workspace's structures as
+triangle surfaces for programs that read meshes rather than DICOM: a 3D
+printer's slicer, a mesh editor, 3D Slicer, or an OpenUSD scene in NVIDIA
+Omniverse (where MONAI-Physio puts its anatomy). What goes out is what the
+3D pane would show: the structures ticked in the data tree, of the active
+structure set, and the visible segments with something in them. Each is
+meshed the way the scene meshes it (surface nets over the filled contours
+or the segment's voxels, three passes of smoothing), on a worker; the files
+written are reported when it is done.
+
+| Entry | What it writes |
+|---|---|
+| STL, one file per structure | binary STL into a folder, `<structure>.stl` each |
+| OBJ with colours | one `.obj`, an object per structure, its colour in the `.mtl` beside it |
+| OpenUSD (.usda) | one text layer, a `Mesh` per structure under `/Structures` |
+| OpenUSD, the *n* phases of *group*, animated | one layer, a time sample per phase (the phases' own structure sets, the same structures by name) |
+
+The last entry is there when the workspace shows a 4D group with a
+structure set on two or more phases: the structures breathe through the
+layer's time codes, one phase each, a whole cycle in four seconds; a
+structure missing from a phase is hidden there. Each phase is meshed on its
+own, so the triangles differ from phase to phase, which USD allows.
+
+The conventions, the same in all three formats
+(`crates/rds-domain/src/surface_export.rs`):
+
+* **Coordinates** are patient coordinates, DICOM LPS, in millimetres - the
+  ones every DICOM object of the study uses, so a surface lands on its CT
+  in any program that places both the same way. The STL header and the OBJ
+  begin with `SPACE=LPS`, the tag 3D Slicer writes into its own files and
+  reads back: Slicer places them correctly, where a file without it would
+  be taken as RAS and mirrored front to back and left to right. The USD
+  layer says `metersPerUnit = 0.001` and `upAxis = "Z"` (superior up).
+* **Winding**: every surface is closed and its triangles turn
+  counter-clockwise seen from outside, with outward normals, so a program
+  that culls back faces or computes a volume gets them right (the mesher
+  winds them so; the writer checks each surface's enclosed volume and turns
+  a mirrored one round).
+* **Names**: files and USD prims are named after the structures, with
+  anything but letters, digits, `-` and `_` made `_` (a prim's leading
+  digit prefixed with `_`), a repeat numbered `_2`; the USD prim keeps the
+  structure's own name in `customData` as `dicomName`.
+
+The MCP tool `export_surfaces` does the same for a dataset of a session:
+`format` `stl`, `obj` or `usd`, `structures` by name or a whole `set`
+([mcp.md](mcp.md)).
+
 ## Saving a picture of the views
 
 *Save ▸ 💾 Save image* writes what the central area shows as a **PNG** or a
@@ -240,7 +291,8 @@ costs in disk, and where to re-fetch a checkpoint after a bad download.
 
 Every model of every engine gets a row, under its engine (TotalSegmentator,
 MRSegmentator, nnU-Net v1, your nnU-Net models, lungmask, MONAI, CT-FM,
-VISTA-3D with NV-Segment-CTMR, SegVol, MedSAM2, nnInteractive) and its
+VISTA-3D with NV-Segment-CTMR, SegVol, MedSAM2, nnInteractive, TotalSynth
+and your TotalSynth checkpoints) and its
 group within it: its state (ready / partly
 downloaded / missing), what it segments and on which modality, its licence
 (in the warning colour when it is not an open one), its size on disk or to

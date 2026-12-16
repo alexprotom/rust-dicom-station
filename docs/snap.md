@@ -11,12 +11,13 @@ inside a snap, and how a version gets from `main` to the store.
 sudo snap install rust-dicom-station
 ```
 
-This installs two commands:
+This installs three commands:
 
 | Command | What it is |
 |---|---|
 | `rust-dicom-station` | The viewer, also in the desktop's application menu. Takes the same arguments as the plain executable: `rust-dicom-station [DICOM_FOLDER] [COMPARISON_FOLDER]` |
 | `rust-dicom-station.rds-mcp` | The MCP server ([mcp.md](mcp.md)) |
+| `rust-dicom-station.rds-pacs` | The PACS server ([pacs-server.md](pacs-server.md), and [below](#the-pacs-server-in-a-snap)) |
 
 snapd installs and connects two runtime snaps with it: `gnome-46-2404` (the
 display libraries, fonts, cursor themes) and `mesa-2404` (the graphics
@@ -153,11 +154,11 @@ Two details of the recipe exist for the server:
   the part below tells the plugin not to look for the snap. `rust-deps` is
   the exact name the plugin's environment check accepts.
 * **`rust-dicom-station`, `plugin: rust`.** It runs `cargo install --locked
-  --path . --features mcp`, which builds both executables with the release
-  profile of `Cargo.toml` (the default `gpu` feature stays on) into
-  `$SNAP/bin`; the plugin puts `$HOME/.cargo/bin` on the build path itself.
-  `Cargo.lock` is not in the repository, so dependencies resolve as they do
-  for every other release build. `CARGO_PROFILE_RELEASE_STRIP=debuginfo` removes the standard
+  --path . --features mcp,pacs-server`, which builds the three executables
+  with the release profile of `Cargo.toml` (the default `gpu` feature stays
+  on) into `$SNAP/bin`; the plugin puts `$HOME/.cargo/bin` on the build path
+  itself. `--locked` holds the dependencies to the repository's
+  `Cargo.lock`, as every other release build does. `CARGO_PROFILE_RELEASE_STRIP=debuginfo` removes the standard
   library's debug information; symbol names stay, so a backtrace still
   names its frames. The version is read from `Cargo.toml`, with the same
   expression the release workflow uses.
@@ -210,9 +211,10 @@ sudo snap install rust-dicom-station --edge
 ## Publishing
 
 `.github/workflows/snap.yml` builds the snap, installs it on the runner, and
-checks two things before anything is published: that
-`rust-dicom-station.rds-mcp --check` runs inside the confinement, and that
-the viewer opens a window under Xvfb and is still running 40 seconds later.
+checks three things before anything is published: that
+`rust-dicom-station.rds-mcp --check` and `rust-dicom-station.rds-pacs --check`
+run inside the confinement, and that the viewer opens a window under Xvfb
+and is still running 40 seconds later.
 Then it uploads the snap as an artifact and, when the secret
 `SNAPCRAFT_STORE_CREDENTIALS` is set, to the store.
 

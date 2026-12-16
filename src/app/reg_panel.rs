@@ -2185,7 +2185,9 @@ impl ViewerApp {
                 .default_open(false)
                 .show(ui, |ui| {
                     ui.checkbox(&mut self.field_on, "Show the deformation field")
-                        .on_hover_text("Draw the displacement on the views and in 3D");
+                        .on_hover_text(
+                            "Draw the displacement on the views (the 3D pane has its own Field)",
+                        );
                     if ui
                         .add_enabled(
                             !res.transform.warp.is_none(),
