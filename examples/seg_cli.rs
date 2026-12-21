@@ -5,7 +5,7 @@
 //! cargo run --release --example seg_cli -- --list [--models ROOT]
 //! cargo run --release --example seg_cli -- <dicom_dir> <out_prefix>
 //!     [--model KEY] [--models ROOT] [--device auto|gpu|cpu] [--parts a,b,...]
-//!     [--nnunet-folder DIR]... [--repeat N]
+//!     [--nnunet-folder DIR]... [--repeat N] [--export exact|nearest]
 //! ```
 //!
 //! `--model` is a registry key (`--list` prints them: `total_fast`,
@@ -17,6 +17,12 @@
 //! settings apply as they do in the viewer: the TotalSegmentator licence
 //! number the licensed models download with, and the nnU-Net model folders
 //! added in its model manager; `--nnunet-folder` adds one more for this run.
+//!
+//! `--export` says how an nnU-Net model's labels reach the scan's grid:
+//! `exact` (the default) interpolates the class scores onto it and takes the
+//! argmax there, as nnU-Net 2.9.0's streaming predictor does; `nearest`
+//! takes the argmax on the model grid and gives each scan voxel the nearest
+//! model voxel's label, as TotalSegmentator up to 2.18 did.
 //!
 //! `--repeat N` runs the model N times in this one process, each run on a
 //! thread of its own as the viewer runs it, and after each prints what the
@@ -58,6 +64,7 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
     let mut parts: Option<Vec<String>> = None;
     let mut list = false;
     let mut repeat = 1usize;
+    let mut export = rust_dicom_station::autoseg::Export::default();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--list" => list = true,
@@ -68,6 +75,11 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
                 let v = args.next().unwrap_or_default();
                 device = DevicePref::from_key(&v)
                     .ok_or_else(|| anyhow::anyhow!("unknown device {v:?}"))?;
+            }
+            "--export" => {
+                let v = args.next().unwrap_or_default();
+                export = rust_dicom_station::autoseg::Export::from_key(&v)
+                    .ok_or_else(|| anyhow::anyhow!("--export takes exact or nearest, not {v:?}"))?;
             }
             "--repeat" => {
                 let v = args.next().ok_or_else(usage)?;
@@ -177,7 +189,11 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
         model.label()
     );
 
-    let opts = RunOptions { device, parts };
+    let opts = RunOptions {
+        device,
+        parts,
+        export,
+    };
     let mut first: Option<Vec<u8>> = None;
     let mut result = None;
     for round in 1..=repeat {
@@ -328,6 +344,6 @@ fn usage() -> anyhow::Error {
     anyhow::anyhow!(
         "usage: seg_cli --list [--models ROOT] | seg_cli <dicom_dir> <out_prefix> [--model KEY] \
          [--models ROOT] [--device auto|gpu|cpu] [--parts a,b,...] [--nnunet-folder DIR]... \
-         [--repeat N]"
+         [--repeat N] [--export exact|nearest]"
     )
 }

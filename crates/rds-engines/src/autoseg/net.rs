@@ -272,6 +272,27 @@ impl UNet {
     /// arena too; give them back once read. The arithmetic is the same to
     /// the bit.
     pub fn forward_cpu_in(&self, x: &Act, arena: &mut Arena) -> Act {
+        let cur = self.features_cpu_in(x, arena);
+        let t_head = Instant::now();
+        let logits = conv3d_in(
+            &cur,
+            &self.head.w,
+            &self.head.b,
+            self.head.classes,
+            [1, 1, 1],
+            [1, 1, 1],
+            arena,
+        );
+        arena.give(cur.data);
+        timing::add(T::CpuHead, t_head);
+        logits
+    }
+
+    /// [`forward_cpu_in`](Self::forward_cpu_in) up to the head: the
+    /// decoder's last features `[head.cin, D, H, W]`, which the head turns
+    /// into logits (the feature ring of `infer` sums these instead). From
+    /// the arena; give them back once read.
+    pub fn features_cpu_in(&self, x: &Act, arena: &mut Arena) -> Act {
         let n = self.enc.len();
         // Every stage's output is a skip connection, and the next stage reads
         // it straight out of `skips` - nothing is copied (stage 0's output is
@@ -337,19 +358,7 @@ impl UNet {
                 arena.give(std::mem::replace(&mut cur, next).data);
             }
         }
-        let t_head = Instant::now();
-        let logits = conv3d_in(
-            &cur,
-            &self.head.w,
-            &self.head.b,
-            self.head.classes,
-            [1, 1, 1],
-            [1, 1, 1],
-            arena,
-        );
-        arena.give(cur.data);
-        timing::add(T::CpuHead, t_head);
-        logits
+        cur
     }
 }
 

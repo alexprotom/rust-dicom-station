@@ -118,6 +118,8 @@ pub struct GpuNet {
     /// class of the piece, its weights and biases.
     heads: Vec<(usize, Tensor<B, 5>, Tensor<B, 1>)>,
     classes: usize,
+    /// Channels of the decoder's last features.
+    features_out: usize,
 }
 
 fn upload5(device: &WgpuDevice, data: &[f32], shape: [usize; 5]) -> Tensor<B, 5> {
@@ -256,6 +258,7 @@ impl GpuNet {
             dec,
             heads,
             classes,
+            features_out: cin,
         })
     }
 
@@ -286,9 +289,88 @@ impl GpuNet {
         p: [usize; 3],
         sink: &mut dyn FnMut(usize, Vec<f32>) -> Result<()>,
     ) -> Result<()> {
+        let features = self.features(patch, p)?;
+        let t_heads = std::time::Instant::now();
+        let mut sink_ns = 0u64;
+        for (c0, w, b) in &self.heads {
+            let piece = guarded(|| -> Result<Vec<f32>> {
+                let logits = conv3d(
+                    features.clone(),
+                    w.clone(),
+                    Some(b.clone()),
+                    ConvOptions::new([1, 1, 1], [0, 0, 0], [1, 1, 1], 1),
+                );
+                // `into_vec` keeps the read-back bytes as the vector where
+                // their alignment allows; `to_vec` always copied them.
+                logits
+                    .into_data()
+                    .into_vec::<f32>()
+                    .map_err(|e| anyhow!("GPU readback failed: {e:?}"))
+            })
+            .context("GPU forward")?;
+            let n = HEAD_CLASSES.min(self.classes - c0);
+            if piece.len() != n * p[0] * p[1] * p[2] {
+                bail!("GPU returned unexpected logits size {}", piece.len());
+            }
+            let t_sink = std::time::Instant::now();
+            sink(*c0, piece)?;
+            sink_ns += t_sink.elapsed().as_nanos() as u64;
+        }
+        super::timing::add_ns(
+            super::timing::Stage::GpuHeads,
+            (t_heads.elapsed().as_nanos() as u64).saturating_sub(sink_ns),
+        );
+        Ok(())
+    }
+
+    /// The decoder's last features, the head's input, `[cin, p0, p1, p2]`,
+    /// handed to `sink` [`HEAD_CLASSES`] channels at a time: the feature
+    /// ring of `infer` sums these and applies the head itself, so a
+    /// 117-class model reads back 32 channels a voxel instead of 117.
+    pub fn forward_features(
+        &self,
+        patch: &[f32],
+        p: [usize; 3],
+        sink: &mut dyn FnMut(usize, Vec<f32>) -> Result<()>,
+    ) -> Result<()> {
+        let features = self.features(patch, p)?;
+        let t_read = std::time::Instant::now();
+        let mut sink_ns = 0u64;
+        let cin = self.features_out;
+        for c0 in (0..cin).step_by(HEAD_CLASSES) {
+            let n = HEAD_CLASSES.min(cin - c0);
+            let piece = guarded(|| -> Result<Vec<f32>> {
+                features
+                    .clone()
+                    .slice([0..1, c0..c0 + n, 0..p[0], 0..p[1], 0..p[2]])
+                    .into_data()
+                    .into_vec::<f32>()
+                    .map_err(|e| anyhow!("GPU readback failed: {e:?}"))
+            })
+            .context("GPU forward")?;
+            if piece.len() != n * p[0] * p[1] * p[2] {
+                bail!("GPU returned unexpected features size {}", piece.len());
+            }
+            let t_sink = std::time::Instant::now();
+            sink(c0, piece)?;
+            sink_ns += t_sink.elapsed().as_nanos() as u64;
+        }
+        super::timing::add_ns(
+            super::timing::Stage::GpuHeads,
+            (t_read.elapsed().as_nanos() as u64).saturating_sub(sink_ns),
+        );
+        Ok(())
+    }
+
+    /// Channels of the decoder's last features (the head's input).
+    pub fn num_features(&self) -> usize {
+        self.features_out
+    }
+
+    /// Encoder and decoder on one patch: the features the head reads.
+    fn features(&self, patch: &[f32], p: [usize; 3]) -> Result<Tensor<B, 5>> {
         let channels = patch.len() / (p[0] * p[1] * p[2]).max(1);
         let t_features = std::time::Instant::now();
-        let mut sink_ns = 0u64;
         let features = guarded(|| -> Result<Tensor<B, 5>> {
             let x = Tensor::<B, 5>::from_data(
                 TensorData::new(patch.to_vec(), [1, channels, p[0], p[1], p[2]]),
@@ -345,36 +427,7 @@ impl GpuNet {
             })?;
             super::timing::add(super::timing::Stage::GpuFeatures, t_features);
         }
-        let t_heads = std::time::Instant::now();
-        for (c0, w, b) in &self.heads {
-            let piece = guarded(|| -> Result<Vec<f32>> {
-                let logits = conv3d(
-                    features.clone(),
-                    w.clone(),
-                    Some(b.clone()),
-                    ConvOptions::new([1, 1, 1], [0, 0, 0], [1, 1, 1], 1),
-                );
-                // `into_vec` keeps the read-back bytes as the vector where
-                // their alignment allows; `to_vec` always copied them.
-                logits
-                    .into_data()
-                    .into_vec::<f32>()
-                    .map_err(|e| anyhow!("GPU readback failed: {e:?}"))
-            })
-            .context("GPU forward")?;
-            let n = HEAD_CLASSES.min(self.classes - c0);
-            if piece.len() != n * p[0] * p[1] * p[2] {
-                bail!("GPU returned unexpected logits size {}", piece.len());
-            }
-            let t_sink = std::time::Instant::now();
-            sink(*c0, piece)?;
-            sink_ns += t_sink.elapsed().as_nanos() as u64;
-        }
-        super::timing::add_ns(
-            super::timing::Stage::GpuHeads,
-            (t_heads.elapsed().as_nanos() as u64).saturating_sub(sink_ns),
-        );
-        Ok(())
+        Ok(features)
     }
 }
 

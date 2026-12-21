@@ -17,7 +17,7 @@ use super::tensor::Mat;
 /// PyTorch's `nn.LayerNorm` default.
 pub const LAYER_NORM_EPS: f32 = 1e-5;
 
-fn parallelism() -> gemm::Parallelism {
+pub(crate) fn parallelism() -> gemm::Parallelism {
     match rayon::current_num_threads() {
         0 | 1 => gemm::Parallelism::None,
         n => gemm::Parallelism::Rayon(n),

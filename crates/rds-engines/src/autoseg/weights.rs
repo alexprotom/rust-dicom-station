@@ -697,6 +697,25 @@ pub const CHECKPOINT_TMP: &str = "checkpoint.tmp.pth";
 /// The release zip while it is being fetched; deleted after unpacking.
 pub const DOWNLOAD_TMP: &str = "download.zip.tmp";
 
+/// The checkpoint files of a fold, in the order they are looked for: the
+/// final one before the best, nnU-Net 2.9.0's safetensors before the
+/// `.pth` of the versions before it (the converter reads either, by
+/// content: `nn::cache::convert_checkpoint`).
+pub const CHECKPOINT_NAMES: [&str; 4] = [
+    "checkpoint_final.safetensors",
+    "checkpoint_final.pth",
+    "checkpoint_best.safetensors",
+    "checkpoint_best.pth",
+];
+
+/// The checkpoint of the fold folder `fold`, if it has one.
+pub fn fold_checkpoint(fold: &Path) -> Option<std::path::PathBuf> {
+    CHECKPOINT_NAMES
+        .iter()
+        .map(|n| fold.join(n))
+        .find(|p| p.is_file())
+}
+
 /// The cache file of one fold: `model.safetensors` for fold 0 (the name a
 /// single-fold model has always had), `model_fold<k>.safetensors` after it.
 pub fn fold_cache_name(fold: u8) -> String {
@@ -881,7 +900,8 @@ pub fn is_cached(spec: &ModelSpec, models_dir: &Path) -> bool {
 #[derive(Debug, PartialEq)]
 pub struct ZipEntries {
     pub plans: String,
-    /// `(fold, entry name)` of each fold's `checkpoint_final.pth`.
+    /// `(fold, entry name)` of each fold's `checkpoint_final` (`.pth`, or
+    /// `.safetensors` from nnU-Net 2.9.0 on).
     pub checkpoints: Vec<(u8, String)>,
 }
 
@@ -921,11 +941,19 @@ pub fn pick_entries(names: &[String], spec: &ModelSpec) -> Result<ZipEntries> {
         .with_context(|| format!("weights zip: no plans.json for {}", spec.plans))?;
     let mut checkpoints = Vec::new();
     for f in 0..spec.folds.max(1) {
-        let want = format!("fold_{f}/checkpoint_final.pth");
-        let c = pool
+        // nnU-Net 2.9.0 writes safetensors, the versions before it `.pth`.
+        let c = [".safetensors", ".pth"]
             .iter()
-            .find(|n| n.ends_with(&want))
-            .with_context(|| format!("weights zip: no {want} for {}", spec.plans))?;
+            .find_map(|ext| {
+                let want = format!("fold_{f}/checkpoint_final{ext}");
+                pool.iter().find(|n| n.ends_with(&want))
+            })
+            .with_context(|| {
+                format!(
+                    "weights zip: no fold_{f}/checkpoint_final for {}",
+                    spec.plans
+                )
+            })?;
         checkpoints.push((f, (*c).clone()));
     }
     Ok(ZipEntries {
@@ -956,11 +984,8 @@ fn local_entries(
     let mut out = Vec::new();
     for &f in folds {
         let fold = src.join(format!("fold_{f}"));
-        let ckpt = ["checkpoint_final.pth", "checkpoint_best.pth"]
-            .iter()
-            .map(|n| fold.join(n))
-            .find(|p| p.is_file())
-            .with_context(|| format!("no checkpoint_final.pth in {}", fold.display()))?;
+        let ckpt = fold_checkpoint(&fold)
+            .with_context(|| format!("no checkpoint_final in {}", fold.display()))?;
         out.push((f, ckpt));
     }
     Ok(out)
@@ -1266,5 +1291,35 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         assert!(pick_entries(&two, &SPEC_3MM).is_err());
+        // A zip of nnU-Net 2.9.0: its checkpoints are safetensors files.
+        let st: Vec<String> = [
+            "plans.json",
+            "fold_0/checkpoint_final.safetensors",
+            "fold_0/checkpoint_best.safetensors",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            pick_entries(&st, &SPEC_3MM).unwrap().checkpoints,
+            [(0, "fold_0/checkpoint_final.safetensors".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_fold_folder_offers_its_final_checkpoint_first() {
+        let dir = std::env::temp_dir().join("rds_fold_checkpoint");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(fold_checkpoint(&dir), None);
+        std::fs::write(dir.join("checkpoint_best.pth"), b"").unwrap();
+        assert_eq!(fold_checkpoint(&dir), Some(dir.join("checkpoint_best.pth")));
+        std::fs::write(dir.join("checkpoint_final.pth"), b"").unwrap();
+        std::fs::write(dir.join("checkpoint_final.safetensors"), b"").unwrap();
+        assert_eq!(
+            fold_checkpoint(&dir),
+            Some(dir.join("checkpoint_final.safetensors"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

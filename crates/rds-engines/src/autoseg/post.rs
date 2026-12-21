@@ -1,6 +1,7 @@
-//! The label post-processing TotalSegmentator applies to some tasks, on the
-//! model grid, before the labels are mapped back to the scan
-//! (`totalsegmentator/postprocessing.py`).
+//! The label post-processing TotalSegmentator applies to some tasks
+//! (`totalsegmentator/postprocessing.py`): on the scan's own grid after an
+//! exact export, as its streaming release runs them, or on the model grid
+//! before the nearest map back, as TotalSegmentator up to 2.18 did.
 //!
 //! * `body`: the trunk keeps its largest connected piece, and pieces of the
 //!   extremities smaller than 50 cm³ are dropped.
@@ -224,13 +225,16 @@ fn dilate_labels(
 
 /// The `vertebrae_pp` post-processing (`postprocess_vertebrae_pp`).
 ///
-/// `s_axis` is the grid axis that increases toward the head; `classes` the
-/// task's table (`vertebrae_C1` .. `vertebrae_L5`).
+/// `s_axis` is the grid axis that runs head to foot, toward the head as its
+/// index grows when `toward_head` (the model grid), the other way when not
+/// (a scan whose slices run from the head down); `classes` the task's
+/// table (`vertebrae_C1` .. `vertebrae_L5`).
 pub fn vertebrae_pp(
     data: &mut [u8],
     dims: [usize; 3],
     spacing: [f64; 3],
     s_axis: usize,
+    toward_head: bool,
     classes: &[&str],
 ) {
     const MIN_SIZE_MM3: f64 = 100.0;
@@ -274,6 +278,11 @@ pub fn vertebrae_pp(
                 0 => v / (d1 * d2),
                 1 => (v / d2) % d1,
                 _ => v % d2,
+            };
+            let coord = if toward_head {
+                coord
+            } else {
+                dims[s_axis] - 1 - coord
             };
             sum[c as usize] += coord as f64;
         }
@@ -373,8 +382,14 @@ mod tests {
         d[9] = 21;
         // 10 mm voxels: every piece is >= 100 mm3; the 3 mm growth is less
         // than a voxel, so nothing grows.
-        vertebrae_pp(&mut d, dims, [10.0, 10.0, 10.0], 0, &classes);
+        let mut flipped: Vec<u8> = d.iter().rev().copied().collect();
+        vertebrae_pp(&mut d, dims, [10.0, 10.0, 10.0], 0, true, &classes);
         assert_eq!(d, vec![24, 24, 0, 0, 23, 23, 0, 0, 22, 22, 0, 0]);
+        // The same spine on a grid whose index runs from the head down (a
+        // scan's slices after an exact export): the same numbering.
+        vertebrae_pp(&mut flipped, dims, [10.0, 10.0, 10.0], 0, false, &classes);
+        let back: Vec<u8> = flipped.iter().rev().copied().collect();
+        assert_eq!(back, d);
     }
 
     /// The label-by-label growth `dilate_labels` used to run, over the

@@ -647,6 +647,9 @@ pub fn convert_checkpoint(
     spec: &ConvertSpec,
     sink: &dyn ProgressSink,
 ) -> Result<HashMap<String, WTensor>> {
+    if is_safetensors(pth) {
+        return convert_safetensors_checkpoint(pth, cache, spec, sink);
+    }
     let mut reader = PthReader::open(pth, spec.top_key)
         .with_context(|| format!("read checkpoint {}", pth.display()))?;
     let metas: Vec<(String, TensorMeta)> = std::mem::take(&mut reader.tensors)
@@ -683,6 +686,177 @@ pub fn convert_checkpoint(
     sink.report(1.0, &format!("Writing the weight cache ({})", spec.label));
     save_tensor_map(cache, &out, StoreDtype::F32)
         .with_context(|| format!("write {}", cache.display()))?;
+    Ok(out)
+}
+
+/// True when `path` starts like a `safetensors` file (an 8-byte header
+/// length, then the JSON header's `{`), not like a zip (a `.pth` of
+/// torch 1.6 on) or a legacy pickle. Whatever the file is called: nnU-Net
+/// 2.9.0 writes `checkpoint_final.safetensors`, and a release zip's
+/// checkpoint is unpacked under a name of ours.
+pub fn is_safetensors(path: &Path) -> bool {
+    let mut head = [0u8; 9];
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    let mut n = [0u8; 8];
+    n.copy_from_slice(&head[..8]);
+    let n = u64::from_le_bytes(n);
+    head[8] == b'{' && (2..100_000_000).contains(&n)
+}
+
+/// The tensor of an nnU-Net checkpoint that holds everything else of it as
+/// JSON (nnU-Net 2.9.0, `nnunetv2/utilities/checkpoints.py`).
+const NNUNET_STATE: &str = "__nnunet_checkpoint_state__";
+
+/// [`convert_checkpoint`] for a `safetensors` file: an nnU-Net 2.9.0
+/// checkpoint, or a file of plain weights.
+///
+/// nnU-Net writes the checkpoint dict as a JSON document in the `U8` tensor
+/// [`NNUNET_STATE`], each tensor in it replaced by a reference to a stored
+/// tensor (`{"$type": "tensor", "name": ...}`); tensors that share memory
+/// are stored once, so the state dict's names (`conv.weight` and its alias
+/// `all_modules.0.weight`, the encoder again under `decoder.encoder.`) are
+/// read from the JSON, not from the stored names. Ordered dicts are tagged
+/// (`{"$type": "OrderedDict", "items": [[key, value], ...]}`). A file
+/// without that tensor is taken as a state dict of plain weights, every
+/// tensor under its own name.
+fn convert_safetensors_checkpoint(
+    path: &Path,
+    cache: &Path,
+    spec: &ConvertSpec,
+    sink: &dyn ProgressSink,
+) -> Result<HashMap<String, WTensor>> {
+    let mut file = std::fs::File::open(path).with_context(|| format!("read {}", path.display()))?;
+    let entries = read_header(&mut file, path)?;
+    drop(file);
+    let by_name: HashMap<&str, &Entry> = entries.iter().map(|e| (e.name.as_str(), e)).collect();
+    // (name in the state dict, stored tensor)
+    let names: Vec<(String, String)> = match by_name.get(NNUNET_STATE) {
+        Some(state) => {
+            let json = read_bytes(path, state.begin, state.end)?;
+            let state: serde_json::Value = serde_json::from_slice(&json)
+                .with_context(|| format!("{}: checkpoint state", path.display()))?;
+            let top = if spec.top_key.is_empty() {
+                &state
+            } else {
+                state.get(spec.top_key).with_context(|| {
+                    format!("{}: the checkpoint has no {}", path.display(), spec.top_key)
+                })?
+            };
+            tensor_refs(top).with_context(|| format!("{}: {}", path.display(), spec.top_key))?
+        }
+        None => entries
+            .iter()
+            .map(|e| (e.name.clone(), e.name.clone()))
+            .collect(),
+    };
+    let metas: Vec<(String, TensorMeta, &Entry)> = names
+        .into_iter()
+        .filter_map(|(name, stored)| {
+            let e = *by_name.get(stored.as_str())?;
+            let dtype = match e.dtype.as_str() {
+                "F32" => super::pickle::Dtype::F32,
+                "F16" => super::pickle::Dtype::F16,
+                _ => return None,
+            };
+            let numel = e.shape.iter().product();
+            let mut stride = vec![1usize; e.shape.len()];
+            for d in (0..e.shape.len().saturating_sub(1)).rev() {
+                stride[d] = stride[d + 1] * e.shape[d + 1];
+            }
+            let meta = TensorMeta {
+                storage_key: stored,
+                dtype,
+                storage_numel: numel,
+                storage_offset: 0,
+                shape: e.shape.clone(),
+                stride,
+            };
+            (spec.keep)(&name, &meta).then_some((name, meta, e))
+        })
+        .collect();
+    if metas.is_empty() {
+        bail!("checkpoint {}: no usable tensors", path.display());
+    }
+    let n = metas.len();
+    let mut out = HashMap::with_capacity(n);
+    for (i, (name, meta, e)) in metas.iter().enumerate() {
+        if sink.cancelled() {
+            bail!(CANCELLED);
+        }
+        sink.report(
+            i as f32 / n as f32,
+            &format!("Converting weights ({}): {}/{n}", spec.label, i + 1),
+        );
+        let width = if meta.dtype == super::pickle::Dtype::F16 {
+            2
+        } else {
+            4
+        };
+        let data = read_tensor(path, e.begin, e.end, width)
+            .with_context(|| format!("read tensor {name}"))?;
+        out.insert(
+            (spec.rename)(name),
+            WTensor {
+                shape: meta.shape.clone(),
+                data,
+            },
+        );
+    }
+    if let Some(dir) = cache.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    sink.report(1.0, &format!("Writing the weight cache ({})", spec.label));
+    save_tensor_map(cache, &out, StoreDtype::F32)
+        .with_context(|| format!("write {}", cache.display()))?;
+    Ok(out)
+}
+
+/// Bytes `begin..end` of `path`.
+fn read_bytes(path: &Path, begin: u64, end: u64) -> Result<Vec<u8>> {
+    use std::io::Seek;
+    let mut file = std::fs::File::open(path)?;
+    file.seek(std::io::SeekFrom::Start(begin))?;
+    let mut out = vec![0u8; (end - begin) as usize];
+    file.read_exact(&mut out)?;
+    Ok(out)
+}
+
+/// The `(key, stored tensor)` pairs of a state dict in nnU-Net's tagged
+/// JSON: an ordered dict (`{"$type": "OrderedDict", "items": [...]}`), a
+/// tagged dict, or a plain JSON object, each value a tensor reference.
+fn tensor_refs(v: &serde_json::Value) -> Result<Vec<(String, String)>> {
+    let tensor = |v: &serde_json::Value| -> Option<String> {
+        (v.get("$type")?.as_str()? == "tensor")
+            .then(|| v.get("name")?.as_str().map(str::to_owned))?
+    };
+    let mut out = Vec::new();
+    match v.get("$type").and_then(|t| t.as_str()) {
+        Some("OrderedDict") | Some("dict") => {
+            let items = v["items"].as_array().context("no items")?;
+            for it in items {
+                let (Some(k), Some(t)) = (it.get(0).and_then(|k| k.as_str()), it.get(1)) else {
+                    continue;
+                };
+                if let Some(name) = tensor(t) {
+                    out.push((k.to_owned(), name));
+                }
+            }
+        }
+        None => {
+            let map = v.as_object().context("not a dict")?;
+            for (k, t) in map {
+                if let Some(name) = tensor(t) {
+                    out.push((k.clone(), name));
+                }
+            }
+        }
+        Some(other) => bail!("a {other}, not a dict of tensors"),
+    }
     Ok(out)
 }
 
@@ -916,5 +1090,137 @@ mod tests {
             t[0].2
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A `safetensors` file of `tensors` (name, dtype, shape, bytes) with
+    /// `metadata`, written as nnU-Net 2.9.0 writes its checkpoints.
+    fn write_raw(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)], metadata: &str) {
+        let mut header = String::from("{");
+        let mut offset = 0usize;
+        for (name, dtype, shape, bytes) in tensors {
+            let shape: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+            header.push_str(&format!(
+                "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{}],\"data_offsets\":[{offset},{}]}},",
+                shape.join(","),
+                offset + bytes.len()
+            ));
+            offset += bytes.len();
+        }
+        header.push_str(&format!("\"__metadata__\":{metadata}}}"));
+        while header.len() % 8 != 0 {
+            header.push(' ');
+        }
+        let mut out = (header.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(header.as_bytes());
+        for (_, _, _, bytes) in tensors {
+            out.extend_from_slice(bytes);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn f32_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn an_nnunet_2_9_checkpoint_converts_under_its_state_dict_names() {
+        let dir = std::env::temp_dir().join("rds_nn_cache_st_ckpt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ckpt = dir.join("checkpoint_final.safetensors");
+        // The state dict lists the convolution under three names (its alias
+        // in `all_modules` and the encoder again under the decoder), stored
+        // once; the optimizer's tensor is not a weight.
+        let state = r#"{"network_weights": {"$type": "OrderedDict", "items": [
+            ["encoder.stages.0.0.convs.0.conv.weight", {"$type": "tensor", "name": "encoder.stages.0.0.convs.0.conv.weight"}],
+            ["encoder.stages.0.0.convs.0.all_modules.0.weight", {"$type": "tensor", "name": "encoder.stages.0.0.convs.0.conv.weight"}],
+            ["decoder.encoder.stages.0.0.convs.0.conv.weight", {"$type": "tensor", "name": "encoder.stages.0.0.convs.0.conv.weight"}],
+            ["decoder.seg_layers.0.weight", {"$type": "tensor", "name": "decoder.seg_layers.0.weight"}]],
+            "attributes": {"_metadata": {}}},
+            "trainer_name": "nnUNetTrainer",
+            "optimizer_state": {"state": {"0": {"momentum_buffer": {"": "tensor", "name": "optimizer_state/state/0/momentum_buffer"}}}}}"#;
+        write_raw(
+            &ckpt,
+            &[
+                (
+                    "decoder.seg_layers.0.weight",
+                    "F32",
+                    vec![2, 1],
+                    f32_bytes(&[5.0, 6.0]),
+                ),
+                (
+                    "encoder.stages.0.0.convs.0.conv.weight",
+                    "F32",
+                    vec![3],
+                    f32_bytes(&[1.0, 2.0, 3.0]),
+                ),
+                (
+                    "optimizer_state/state/0/momentum_buffer",
+                    "F32",
+                    vec![1],
+                    f32_bytes(&[9.0]),
+                ),
+                (
+                    NNUNET_STATE,
+                    "U8",
+                    vec![state.len()],
+                    state.as_bytes().to_vec(),
+                ),
+            ],
+            r#"{"format": "\"nnunetv2-checkpoint\"", "format_version": "1"}"#,
+        );
+        assert!(is_safetensors(&ckpt));
+        let spec = ConvertSpec {
+            top_key: "network_weights",
+            keep: &|name, _| {
+                !name.starts_with("decoder.encoder.") && !name.contains(".all_modules.")
+            },
+            rename: &|name| name.to_string(),
+            label: "test",
+        };
+        let cache = dir.join("model.safetensors");
+        let got = convert_checkpoint(&ckpt, &cache, &spec, &crate::progress::Quiet).unwrap();
+        let mut names: Vec<&String> = got.keys().collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "decoder.seg_layers.0.weight",
+                "encoder.stages.0.0.convs.0.conv.weight"
+            ]
+        );
+        assert_eq!(
+            got["encoder.stages.0.0.convs.0.conv.weight"].data,
+            [1.0, 2.0, 3.0]
+        );
+        assert_eq!(got["decoder.seg_layers.0.weight"].shape, [2, 1]);
+        assert_eq!(
+            load_safetensors(&cache).unwrap()["decoder.seg_layers.0.weight"].data,
+            [5.0, 6.0]
+        );
+        // A file of plain weights: every tensor under its own name.
+        let plain = dir.join("weights.safetensors");
+        write_raw(
+            &plain,
+            &[("a.weight", "F16", vec![2], vec![0x00, 0x3c, 0x00, 0x40])],
+            "{}",
+        );
+        let all = ConvertSpec {
+            top_key: "",
+            keep: &|_, _| true,
+            rename: &|name| name.to_string(),
+            label: "test",
+        };
+        let got = convert_checkpoint(
+            &plain,
+            &dir.join("plain.cache"),
+            &all,
+            &crate::progress::Quiet,
+        )
+        .unwrap();
+        assert_eq!(got["a.weight"].data, [1.0, 2.0]);
+        // A torch zip is not mistaken for one.
+        std::fs::write(dir.join("z.pth"), b"PK\x03\x04\x14\x00\x00\x00\x08\x00").unwrap();
+        assert!(!is_safetensors(&dir.join("z.pth")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

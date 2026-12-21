@@ -342,11 +342,24 @@ fn parse_old_architecture(cfg: &Map<String, Value>) -> Result<NetSpec> {
     })
 }
 
-/// The last component of a dotted Python class path.
+/// The last component of a dotted Python class path. From nnU-Net 2.9.0 on
+/// an argument may be a list of classes, one per stage; a list whose
+/// entries all name the same class is that class, and a list of different
+/// ones is nothing this engine knows (`""`, refused by the caller).
 fn class_tail(v: Option<&Value>) -> &str {
-    v.and_then(|v| v.as_str())
-        .map(|s| s.rsplit('.').next().unwrap_or(s))
-        .unwrap_or("")
+    match v {
+        Some(Value::String(s)) => s.rsplit('.').next().unwrap_or(s),
+        Some(Value::Array(items)) => {
+            let mut tails = items
+                .iter()
+                .map(|i| i.as_str().map(|s| s.rsplit('.').next().unwrap_or(s)));
+            match tails.next() {
+                Some(Some(first)) if tails.all(|t| t == Some(first)) => first,
+                _ => "",
+            }
+        }
+        _ => "",
+    }
 }
 
 /// nnU-Net 2.2 and later: the `architecture` object with the class name
@@ -507,6 +520,18 @@ mod tests {
                                  "data_identifier": "nnUNetPlans_3d_fullres_high"}}
             }}}}"#
         )
+    }
+
+    #[test]
+    fn a_list_of_one_class_per_stage_is_that_class() {
+        let one: Value = serde_json::json!("torch.nn.modules.conv.Conv3d");
+        let same: Value = serde_json::json!(["torch.nn.Conv3d", "torch.nn.modules.conv.Conv3d"]);
+        let mixed: Value = serde_json::json!(["torch.nn.Conv3d", "torch.nn.Conv2d"]);
+        assert_eq!(class_tail(Some(&one)), "Conv3d");
+        assert_eq!(class_tail(Some(&same)), "Conv3d");
+        assert_eq!(class_tail(Some(&mixed)), "");
+        assert_eq!(class_tail(Some(&serde_json::json!([]))), "");
+        assert_eq!(class_tail(None), "");
     }
 
     #[test]

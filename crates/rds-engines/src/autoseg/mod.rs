@@ -19,14 +19,19 @@
 //! TotalSegmentator, [S,P,L] for MRSegmentator) → resample to the model's
 //! spacing (trilinear) → normalize (fixed CT window, or the image's own
 //! z-score for MR) → sliding-window inference, Gaussian-weighted, no
-//! mirroring TTA, folds summed → argmax → merge sub-model labels through
-//! their tables → task post-processing → nearest-neighbour map back to the
+//! mirroring TTA, folds summed, streamed row by row ([`infer`]) → the class
+//! scores interpolated onto the scan grid and the argmax taken there
+//! ([`export`], the exact export of nnU-Net 2.9.0's streaming predictor;
+//! [`task::Export::Nearest`] keeps the argmax on the model grid and the
+//! nearest-neighbour map back of TotalSegmentator up to 2.18) → merge
+//! sub-model labels through their tables → task post-processing on the
 //! scan grid.
 
 pub mod classes;
 pub mod config;
 pub mod cpu;
 pub mod custom;
+pub mod export;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod infer;
@@ -48,7 +53,7 @@ use crate::progress::{Progress, ProgressSink};
 use crate::volume::Volume;
 pub use kept::{release_networks, KeepNetworks};
 pub use task::{
-    all_tasks, download_needed, run_task_labels, task_by_key, NnOptions, NnTask, TaskLabels,
+    all_tasks, download_needed, run_task_labels, task_by_key, Export, NnOptions, NnTask, TaskLabels,
 };
 
 /// Which TotalSegmentator model set to run.

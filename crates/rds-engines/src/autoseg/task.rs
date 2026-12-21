@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use super::kept::{self, NetKey, Nets, PartNets};
 use super::timing::{self, Stage};
 use super::weights::{self, ModelSpec};
-use super::{cpu, infer, net, post, preprocess};
+use super::{cpu, export, infer, net, post, preprocess};
 use crate::nn::device::DevicePref;
 use crate::progress::{Progress, ProgressSink, CANCELLED};
 use crate::volume::{paste_labels, Volume};
@@ -224,6 +224,39 @@ pub struct NnOptions {
     pub device: DevicePref,
     /// For a task of several parts, which ones to run (`None`: all).
     pub parts: Option<Vec<bool>>,
+    /// How the labels reach the scan's grid.
+    pub export: Export,
+}
+
+/// How a task's labels reach the scan's own grid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Export {
+    /// The class scores interpolated onto the scan's grid and the argmax
+    /// taken there ([`super::export`]): nnU-Net's own predictor, and
+    /// TotalSegmentator's from its streaming release on. The labelling
+    /// rules of a task (`body`, the vertebrae's) run on the scan's grid.
+    #[default]
+    Exact,
+    /// The argmax on the model grid, each scan voxel given the label of the
+    /// nearest model voxel: TotalSegmentator up to 2.18. The labelling rules
+    /// run on the model grid.
+    Nearest,
+}
+
+impl Export {
+    /// The word the command line and the settings use.
+    pub fn key(self) -> &'static str {
+        match self {
+            Export::Exact => "exact",
+            Export::Nearest => "nearest",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Export> {
+        [Export::Exact, Export::Nearest]
+            .into_iter()
+            .find(|e| e.key() == key)
+    }
 }
 
 /// A task's answer on the scan's own grid.
@@ -322,8 +355,7 @@ pub fn run_task_labels(
     }
     let (base, span) = window;
     let Some(crop) = task.crop else {
-        let (labels, device) =
-            run_parts(volume, task, &parts, opts.device, root, window, progress)?;
+        let (labels, device) = run_parts(volume, task, &parts, opts, root, window, progress)?;
         return Ok(TaskLabels {
             labels,
             device,
@@ -341,6 +373,7 @@ pub fn run_task_labels(
         &NnOptions {
             device: opts.device,
             parts: None,
+            export: opts.export,
         },
         root,
         (base, coarse_span),
@@ -376,7 +409,7 @@ pub fn run_task_labels(
         &sub,
         task,
         &parts,
-        opts.device,
+        opts,
         root,
         (base + coarse_span, span - coarse_span),
         progress,
@@ -522,6 +555,74 @@ impl Hooks<'_> {
         arena.give(x.data);
         sum
     }
+
+    /// The features each fold's head reads, fold after fold: the channels
+    /// of `head` (see [`ring_head`]).
+    fn forward_features(
+        &self,
+        head: &infer::LinearHead,
+        patch: &[f32],
+        sink: &mut infer::ClassSink<'_>,
+    ) -> Result<()> {
+        let folds = match &self.nets.nets {
+            Nets::Cpu(n) => n.len(),
+            #[cfg(feature = "gpu")]
+            Nets::Gpu(g) => g.len(),
+        };
+        let f = head.channels / folds.max(1);
+        match &self.nets.nets {
+            Nets::Cpu(nets) => {
+                let [p0, p1, p2] = self.patch;
+                let mut arena = self.arena.lock().unwrap_or_else(|p| p.into_inner());
+                let mut x = arena.act(1, p0, p1, p2);
+                x.data.copy_from_slice(patch);
+                for (k, n) in nets.iter().enumerate() {
+                    let feat = n.features_cpu_in(&x, &mut arena);
+                    let res = sink(k * f, Cow::Borrowed(&feat.data));
+                    arena.give(feat.data);
+                    if let Err(e) = res {
+                        arena.give(x.data);
+                        return Err(e);
+                    }
+                }
+                arena.give(x.data);
+                Ok(())
+            }
+            #[cfg(feature = "gpu")]
+            Nets::Gpu(gnets) => {
+                for (k, g) in gnets.iter().enumerate() {
+                    g.forward_features(patch, self.patch, &mut |c0, piece| {
+                        sink(k * f + c0, Cow::Owned(piece))
+                    })?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The head of `infer`'s feature ring for these folds, when summing their
+/// features costs less than summing the classes: `folds x features <
+/// classes`, a 117-class network at 32 features but not a part of `total`
+/// with 24 classes (as nnU-Net 2.9.0's streaming predictor decides).
+/// `RDS_LOGIT_RING` set keeps the logits whatever the sizes (nnU-Net's
+/// `--logit_ring`), for comparing.
+fn ring_head(nets: &[net::UNet]) -> Option<infer::LinearHead> {
+    let first = &nets.first()?.head;
+    let (classes, features) = (first.classes, first.cin);
+    if std::env::var_os("RDS_LOGIT_RING").is_some()
+        || nets.len() * features >= classes
+        || nets
+            .iter()
+            .any(|n| n.head.classes != classes || n.head.cin != features)
+    {
+        return None;
+    }
+    let heads: Vec<(&[f32], &[f32])> = nets
+        .iter()
+        .map(|n| (n.head.w.as_slice(), n.head.b.as_slice()))
+        .collect();
+    Some(infer::LinearHead::of_folds(&heads, classes, features))
 }
 
 impl infer::InferHooks for Hooks<'_> {
@@ -535,6 +636,9 @@ impl infer::InferHooks for Hooks<'_> {
     }
 
     fn forward_classes(&self, patch: &[f32], sink: &mut infer::ClassSink<'_>) -> Result<()> {
+        if let Some(head) = &self.nets.head {
+            return self.forward_features(head, patch, sink);
+        }
         match &self.nets.nets {
             Nets::Cpu(nets) => {
                 let mut arena = self.arena.lock().unwrap_or_else(|p| p.into_inner());
@@ -572,18 +676,23 @@ impl infer::InferHooks for Hooks<'_> {
         }
     }
 
-    /// One network on the GPU only: its logits go on in class pieces, so a
-    /// tile computed ahead costs a piece of memory. Folds are summed into
-    /// whole logits first, and a tile ahead would hold several of those.
+    /// One network on the GPU, or the features of several: they go on in
+    /// pieces, so a tile computed ahead costs a piece of memory. The logits
+    /// of folds are summed into whole logits first, and a tile ahead would
+    /// hold several of those.
     fn overlaps(&self) -> bool {
         #[cfg(feature = "gpu")]
         {
-            matches!(&self.nets.nets, Nets::Gpu(g) if g.len() == 1)
+            matches!(&self.nets.nets, Nets::Gpu(g) if g.len() == 1 || self.nets.head.is_some())
         }
         #[cfg(not(feature = "gpu"))]
         {
             false
         }
+    }
+
+    fn head(&self) -> Option<&infer::LinearHead> {
+        self.nets.head.as_ref()
     }
 
     fn tile_done(&self, done: usize, total: usize) -> bool {
@@ -638,6 +747,7 @@ fn part_nets(
             .collect::<Result<_>>()
             .with_context(|| format!("assemble network ({})", part.spec.label))?;
         let classes = nets[0].num_classes();
+        let head = ring_head(&nets);
         let nets = match gpu {
             None => Nets::Cpu(nets),
             #[cfg(feature = "gpu")]
@@ -656,6 +766,7 @@ fn part_nets(
         Ok(PartNets {
             classes,
             nets,
+            head,
             bytes,
         })
     })
@@ -671,12 +782,13 @@ fn run_parts(
     volume: &Volume,
     task: &NnTask,
     parts: &[Part],
-    device: DevicePref,
+    opts: &NnOptions,
     root: &Path,
     window: (f32, f32),
     progress: &Progress,
 ) -> Result<(Vec<u8>, String)> {
     let t_run = Instant::now();
+    let (device, export) = (opts.device, opts.export);
     let n_models = parts.len();
     let (base, span) = window;
     let phase = |p: &Progress, at: f32, len: f32| p.set_phase(base + span * at, span * len);
@@ -741,7 +853,17 @@ fn run_parts(
         bail!(CANCELLED);
     }
 
-    let mut global = vec![0u8; vol_model.len()];
+    // The labels the parts are merged into: on the scan's grid when they
+    // are exported exactly, on the model grid for the nearest map.
+    let exact = export == Export::Exact;
+    let mut global = vec![
+        0u8;
+        if exact {
+            volume.data.len()
+        } else {
+            vol_model.len()
+        }
+    ];
     let infer_span = 0.75 / n_models as f32;
     for (mi, (config, part)) in configs.iter().zip(parts).enumerate() {
         phase(progress, 0.2 + mi as f32 * infer_span, infer_span);
@@ -766,15 +888,33 @@ fn run_parts(
                     model: (mi, n_models),
                     label: task.label,
                 };
-                infer::predict(
-                    &vol_model,
-                    map.model_dims,
-                    nets.classes,
-                    &cfg,
-                    task.step,
-                    &hooks,
-                )
-                .with_context(|| format!("inference ({})", part.spec.label))
+                let plan = infer::nnunet_plan(map.model_dims, cfg.patch_size, task.step);
+                let run = if exact {
+                    let mut out = export::ScanExport::new(&map, volume.dims, nets.classes, &plan);
+                    infer::predict_into(
+                        &vol_model,
+                        map.model_dims,
+                        nets.classes,
+                        &cfg,
+                        &plan,
+                        &hooks,
+                        &mut out,
+                    )
+                    .map(|()| out.labels())
+                } else {
+                    let mut out = infer::ArgmaxOut::new(map.model_dims, nets.classes);
+                    infer::predict_into(
+                        &vol_model,
+                        map.model_dims,
+                        nets.classes,
+                        &cfg,
+                        &plan,
+                        &hooks,
+                        &mut out,
+                    )
+                    .map(|()| out.labels)
+                };
+                run.with_context(|| format!("inference ({})", part.spec.label))
             };
         let local = match run_part(gpu.as_ref(), &device_desc) {
             // The GPU had not the room: under `Auto` the part, and the rest
@@ -817,23 +957,50 @@ fn run_parts(
 
     phase(progress, 0.95, 0.05);
     let t = Instant::now();
+    // The grid the labelling rules run on: the scan's (C order
+    // `[nz, ny, nx]`) or the model's, and which of its axes runs toward the
+    // head, in which direction.
+    let model_s = axes.targets().iter().position(|t| t.z > 0.5).unwrap_or(0);
+    let (dims, grid_spacing, s_axis, toward_head) = if exact {
+        let [nx, ny, nz] = volume.dims;
+        let [sx, sy, sz] = volume.spacing;
+        (
+            [nz, ny, nx],
+            [sz, sy, sx],
+            2 - map.perm[model_s],
+            !map.flip[model_s],
+        )
+    } else {
+        (map.model_dims, spacing, model_s, true)
+    };
     match task.post {
         Post::None | Post::NnUnetV1 | Post::RemoveOutside { .. } => {}
         Post::Body => {
             progress.report(0.0, "Cleaning up the outline");
-            post::body(&mut global, map.model_dims, spacing, task.classes);
+            post::body(&mut global, dims, grid_spacing, task.classes);
         }
         Post::VertebraePp => {
             progress.report(0.0, "Numbering the vertebrae");
-            let s_axis = axes.targets().iter().position(|t| t.z > 0.5).unwrap_or(0);
-            post::vertebrae_pp(&mut global, map.model_dims, spacing, s_axis, task.classes);
+            post::vertebrae_pp(
+                &mut global,
+                dims,
+                grid_spacing,
+                s_axis,
+                toward_head,
+                task.classes,
+            );
         }
     }
     timing::add(Stage::Post, t);
-    progress.report(0.0, "Mapping labels back to the scan grid");
-    let t = Instant::now();
-    let mut labels = preprocess::labels_to_volume_grid(&global, &map, volume);
-    timing::add(Stage::BackMap, t);
+    let mut labels = if exact {
+        global
+    } else {
+        progress.report(0.0, "Mapping labels back to the scan grid");
+        let t = Instant::now();
+        let labels = preprocess::labels_to_volume_grid(&global, &map, volume);
+        timing::add(Stage::BackMap, t);
+        labels
+    };
     let t = Instant::now();
     if task.post == Post::NnUnetV1 {
         let dir = weights::spec_dir(root, &parts[0].spec);

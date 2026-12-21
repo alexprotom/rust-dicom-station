@@ -217,7 +217,8 @@ Two rows above the list:
 * **Your nnU-Net v2 models** - **➕ Add a model folder** takes a trained
   nnU-Net v2 model: a training folder as nnU-Net writes it
   (`<trainer>__<plans>__<configuration>/` with `plans.json`,
-  `dataset.json` and `fold_<k>/checkpoint_final.pth`), or the dataset
+  `dataset.json` and `fold_<k>/checkpoint_final.pth`, or
+  `checkpoint_final.safetensors` from nnU-Net 2.9.0 on), or the dataset
   folder above it when it holds one training. It joins the model list
   under *Your nnU-Net models* as `custom_<dataset name>`, with the classes
   of its `dataset.json`, every fold it has ensembled, CT or MR by its
@@ -226,7 +227,11 @@ Two rows above the list:
   regions); a folder that is not is listed with *not usable* and the
   reason. The folder is only read: its weights are converted into
   `custom/<key>/` of the model folder on first use. The image is fed in
-  the `[S, A, R]` orientation TotalSegmentator's models are trained in.
+  the `[S, A, R]` orientation TotalSegmentator's models are trained in,
+  which is also the array nnU-Net 2.9.0 reads a new dataset into (its
+  default reader, `SimpleITKIOWithReorient`, turns every image to RAS);
+  a model trained before 2.9.0 on images stored in other orientations
+  relies on its mirroring augmentation.
 
 ## Weights and where they come from
 
@@ -251,7 +256,11 @@ system-wide is honoured), and converted once:
 The conversion is native: `nn/pickle.rs` reads PyTorch's zip checkpoints and
 its older pickle-stream format (a minimal pickle machine: persistent storage
 ids, `_rebuild_tensor_v2`, `_rebuild_from_type_v2`, `_rebuild_parameter`,
-shapes, strides, offsets), and the state dict is written as `safetensors`.
+shapes, strides, offsets), `nn/cache.rs` the `safetensors` checkpoints of
+nnU-Net 2.9.0 (the checkpoint dict as JSON in the tensor
+`__nnunet_checkpoint_state__`, each tensor a reference to a stored one,
+aliases stored once), the format being told by the file's first bytes, and
+the state dict is written as `safetensors`.
 `nn/pyobj.rs` reads plain pickles with numpy values (nnU-Net v1's
 `plans.pkl`) as JSON, and `nn/remote_zip.rs` reads single members of a
 remote zip through range requests. A TotalSegmentator v3 zip holds two trainings side
@@ -295,19 +304,41 @@ resolved - as a `PlainConvUNet` or a `ResidualEncoderUNet`.
    `total` and `total_mr`, 0.5 for every other task, as upstream - and
    Gaussian importance weighting (σ = patch/8). Several folds are an
    ensemble: their logits are summed in the accumulator. The accumulator is
-   a ring buffer along the leading axis, and for models with many classes
-   at fine resolution also split into strips across the second axis, so its
-   memory stays under 3 GB whatever the scan - or under a quarter of the
-   memory the system has free, when that is less (read on Linux, Android
-   and Windows; a tablet, or a busy workstation: the 3 mm
-   `total` model then runs in two or three strips, a little slower, with
-   the same labels).
-6. **Label merging** of sub-models into the task's table, later sub-models
+   a ring buffer along the leading axis, one row taller than the patch, and
+   for models with many classes at fine resolution also split into strips
+   across the second axis, so its memory stays under 3 GB whatever the
+   scan - or under a quarter of the memory the system has free, when that
+   is less (read on Linux, Android and Windows; a tablet, or a busy
+   workstation: the 3 mm `total` model then runs in two or three strips, a
+   little slower, with the same labels). Where the folds' features are
+   fewer than the classes (one 117-class network at 32 features; not a
+   part of `total` with two dozen classes), the ring holds the features
+   the network's last 1×1×1 layer reads and that layer runs once per
+   finished row: 3.7 times less memory and readback for the same sums, in
+   another order (the *feature ring* of nnU-Net 2.9.0's streaming
+   predictor; `RDS_LOGIT_RING=1` keeps the logits, for comparing).
+6. **Exact export** onto the scan's grid, row by row as the ring finishes
+   them (`autoseg/export.rs`): each scan voxel's class scores are the
+   trilinear interpolation of the eight model voxels around it (the
+   Gaussian-weighted mean of the windows' logits there, at the inverse of
+   the resampling's map), and its label the largest - the argmax of the
+   scores resampled to the scan as a whole, which is what nnU-Net's own
+   predictor does, computed from two rows at a time. Voxels whose eight
+   neighbours agree on their best class by a margin no weighting can
+   overturn skip the per-class sums. This is the export of Isensee et al.,
+   *Segment Everything, Materialize Nothing* (arXiv:2611.27630), as
+   nnU-Net 2.9.0's `nnUNetv2_predict_streaming` and TotalSegmentator's
+   streaming release run it; their paper measures 0.5 to 0.9 Dice points
+   gained over the nearest-neighbour map. `seg_cli --export nearest` keeps
+   the older path: the argmax on the model grid, each scan voxel given the
+   nearest model voxel's label, as TotalSegmentator up to 2.18 does (and
+   the labelling rules of step 8 on the model grid, before that map).
+7. **Label merging** of sub-models into the task's table, later sub-models
    winning at overlaps (TotalSegmentator's order).
-7. **Post-processing** where the task has it: `body` keeps the largest trunk
-   piece and drops small extremity islands; `vertebrae_pp` renumbers the
-   vertebral bodies from the `total` vertebrae they touch.
-8. **Back-mapping** to the scan's grid by nearest neighbour.
+8. **Post-processing** where the task has it, on the scan's grid:
+   `body` keeps the largest trunk piece and drops small extremity islands;
+   `vertebrae_pp` renumbers the vertebral bodies from the `total`
+   vertebrae they touch.
 9. **On the scan's grid**, for the tasks that have it: upstream's
    `remove_outside` (`heartchambers_highres`: labels outside heart, aorta
    and inferior vena cava of the crop model, dilated by 10 mm in whole
@@ -439,8 +470,14 @@ downloading and converting the 135 MB of `total_fast` once 3.5 s (on a
 fast line), loading the series 0.06 s, resampling and mapping back 0.02 s, reading the
 weights from the cache 0.03 to 1.2 s, the weighted accumulation 0.35 s at
 3 mm and 3 s at 1.5 mm, the argmax 0.1 and 0.6 s, the masks 0.05 s. On the
-GPU, reading the logits back (16 classes at a time, a third of the 3 mm
-run) is what is left beside the convolutions.
+GPU, reading the logits back (16 classes at a time) was what was left
+beside the convolutions: 1.6 s of the 3 mm run. Since 0.12.17 the 117-class
+models sum the network's 32 features instead (the feature ring): 0.36 s of
+readback, 0.10 s of accumulation instead of 0.37 s, 0.10 s for the head
+on the finished rows, the run 4.9 to 5.6 s instead of 6.0 to 6.2 s with the
+same labels (one voxel of 35 million differs, at a tie). The exact export
+onto the scan's grid takes 0.22 s of the 3 mm run, where the argmax and the
+nearest map took 0.1 s.
 
 What was made faster without changing a label: the convolutions on the GPU
 (above); on the CPU the upsampling, written straight into the concatenation
@@ -462,6 +499,21 @@ Every port is checked against its reference implementation:
   0.9995 across 90 structures** (worst 0.992); a single preprocessed patch
   reproduces the 3 mm checkpoint's logits to 1 × 10⁻⁴ with 100 % argmax
   agreement; CPU and GPU engines gave bit-identical labels over a full run.
+  Those comparisons are of the nearest-neighbour export, TotalSegmentator
+  2.18's (`--export nearest`).
+* **The exact export** - its unit tests hold it to the argmax of the scores
+  of a whole volume interpolated without streaming, voxel for voxel, in one
+  strip and in many, and on a scan whose grid is the model's to the plain
+  argmax; the feature ring labels as the logit ring does but for ties
+  closer than the rounding. On the bundled CT (0.98 × 0.98 × 3 mm) with the
+  3 mm `total` model, it and the nearest export find the same 90
+  structures and differ on 6.7 % of the labelled voxels, all at borders:
+  mean Dice 0.916 between the two over the 87 structures of 1000 voxels or
+  more, the thin ones lowest (`rib_right_12` 0.80), the large ones' centres
+  within 0.1 voxel of each other and their volumes within 3 % (6 % for a
+  few). That is the border a 3 mm model draws at the scan's own resolution
+  instead of in 3 mm steps; the paper's measurement of what it gains
+  against manual labels is at 1.5 mm, 0.5 to 0.9 Dice points.
 * **v3** - the plain and the residual-encoder 3 mm checkpoints reproduce
   PyTorch's logits to 1.4 × 10⁻⁴ and 1.3 × 10⁻³ (5 × 10⁻⁶ of the logit
   range), argmax identical. v2 and v3 agree at mean Dice 0.95 over the 90
@@ -547,6 +599,7 @@ cargo run --release --example seg_cli -- --list [--models ROOT]
 # segment: labels .bin + class table and organ list .json
 cargo run --release --example seg_cli -- <dicom_dir> <out_prefix> \
     [--model KEY] [--models ROOT] [--device auto|gpu|cpu] [--parts organs,cardiac,...]
+    [--export exact|nearest]
 
 # dump one preprocessed patch + its logits (for numerical comparison)
 cargo run --release --example autoseg_probe -- <dicom_dir> <models_dir> \
@@ -559,8 +612,9 @@ device, the resampling, the weights, the normalization, and inside the
 sliding window the patch extraction, the network (split into its
 convolutions, norms, upsampling and head on the CPU, its encoder and
 decoder and its head with the readback on the GPU), the accumulation, the
-argmax and the wait for the GPU, then the merge, the post-processing and the
-map back; `seg_cli` adds the series' loading and the masks built from the
+head of a feature ring, the argmax or the export onto the scan's grid and
+the wait for the GPU, then the merge, the post-processing and (for the
+nearest export) the map back; `seg_cli` adds the series' loading and the masks built from the
 labels. The table under [Run times](#run-times) was measured that way.
 
 `autoseg_cli` is the older name of `seg_cli` and takes the same arguments
