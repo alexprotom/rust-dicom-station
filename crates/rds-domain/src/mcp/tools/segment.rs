@@ -133,6 +133,7 @@ pub fn segment_organs(core: &mut Core, a: OrgansArgs, p: &Progress) -> Result<Va
     let opts = zoo::RunOptions {
         device: core.session.config.device_pref(),
         parts,
+        export: Default::default(),
     };
     let result = model.run(&volume, &opts, &root, p)?;
     if result.organs.is_empty() {

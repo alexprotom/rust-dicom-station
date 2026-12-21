@@ -18,7 +18,26 @@
 //! exceed the memory budget (a hundred classes at native resolution), the
 //! volume is processed in strips along the second axis, each strip re-running
 //! the windows that cross it. Peak memory stays near
-//! `classes x patch0 x strip x D2` floats whatever the scan's size.
+//! `classes x (patch0 + 1) x strip x D2` floats whatever the scan's size.
+//!
+//! What becomes of a finished row is the caller's ([`RowOut`]): its argmax
+//! on the model grid ([`predict_plan`]), or the exact export of
+//! `autoseg::export`, which interpolates the scores of two consecutive rows
+//! onto the scan's own grid and takes the argmax there (Isensee et al.,
+//! *Segment Everything, Materialize Nothing: Exact Streaming Inference for
+//! Many-Class 3D Segmentation*, arXiv:2611.27630; nnU-Net 2.9.0's
+//! `nnUNetPredictorStreaming`). The ring has one slot more than the patch
+//! is tall, so a finished row stays readable until the next one is: the
+//! paper's ring of 193 slices for a 192-voxel patch.
+//!
+//! **Feature ring.** Everything between the network's last layer, a 1×1×1
+//! convolution, and the argmax is linear (the Gaussian weights, the sum over
+//! windows and folds, linear interpolation), so the ring may hold that
+//! layer's *input*, the decoder's last features, instead of one channel per
+//! class, and the layer runs once per finished row ([`LinearHead`],
+//! [`InferHooks::head`]). With 32 features and 117 classes the ring and the
+//! network's readback are 3.7 times smaller, and the sums are the same up to
+//! rounding (they run in another order): the paper's Proposition 1.
 
 use std::borrow::Cow;
 
@@ -180,6 +199,134 @@ pub trait InferHooks: Sync {
 
     /// Called after each tile: `done` of `total`. Return false to cancel.
     fn tile_done(&self, done: usize, total: usize) -> bool;
+
+    /// The network's last layer, when [`forward_classes`](Self::forward_classes)
+    /// hands over that layer's input (`head.channels` channels: the
+    /// decoder's features, one block per fold) rather than the logits: the
+    /// feature ring of the module notes. `None`, the default: logits.
+    fn head(&self) -> Option<&LinearHead> {
+        None
+    }
+}
+
+/// A 1×1×1 convolution applied to the summed features of a finished row:
+/// `logits[c] = Σ_k w[c][k] · features[k] + b[c]`. A fold ensemble is one
+/// head over the folds' features side by side, its weights the folds'
+/// heads side by side and its bias their biases summed, which is the sum of
+/// the folds' logits.
+#[derive(Clone, Debug)]
+pub struct LinearHead {
+    /// `[classes][channels]`, row-major.
+    pub w: Vec<f32>,
+    /// `[classes]`.
+    pub b: Vec<f32>,
+    pub classes: usize,
+    pub channels: usize,
+}
+
+impl LinearHead {
+    /// The folds' heads `(w [classes][features], b [classes])` as one head
+    /// over their features side by side.
+    pub fn of_folds(heads: &[(&[f32], &[f32])], classes: usize, features: usize) -> LinearHead {
+        let channels = heads.len() * features;
+        let mut w = vec![0f32; classes * channels];
+        let mut b = vec![0f32; classes];
+        for (k, (hw, hb)) in heads.iter().enumerate() {
+            for c in 0..classes {
+                w[c * channels + k * features..c * channels + (k + 1) * features]
+                    .copy_from_slice(&hw[c * features..(c + 1) * features]);
+                b[c] += hb[c];
+            }
+        }
+        LinearHead {
+            w,
+            b,
+            classes,
+            channels,
+        }
+    }
+}
+
+/// What becomes of the rows of the weighted sums as they are finished.
+///
+/// The volume is run strip by strip along axis 1 (one strip when memory
+/// allows); within a strip, rows along axis 0 are handed over in order,
+/// each once, as the weighted sums of the logits, `[classes][held][d2]`,
+/// `held` the rows of axis 1 the strip holds (not divided by the sum of the
+/// weights: see [`weight_sums`]).
+pub trait RowOut {
+    /// Rows of axis 1 a strip must hold past its own upper edge: 1 for an
+    /// output that interpolates between neighbouring voxels, 0 otherwise.
+    fn halo(&self) -> usize {
+        0
+    }
+
+    /// A strip starts: it owns axis-1 rows `lo..hi` and holds `lo..held`
+    /// (`held` is `hi` plus the halo, within the volume).
+    fn start_strip(&mut self, lo: usize, hi: usize, held: usize) -> Result<()>;
+
+    /// Row `r` of the strip is finished. `prev` is row `r - 1` of the same
+    /// strip (`None` for row 0), still readable.
+    fn row(&mut self, r: usize, cur: &[f32], prev: Option<&[f32]>) -> Result<()>;
+}
+
+/// The argmax of every row, on the model grid: what [`predict_plan`] returns.
+pub struct ArgmaxOut {
+    pub labels: Vec<u8>,
+    dims: [usize; 3],
+    classes: usize,
+    strip: (usize, usize, usize),
+}
+
+impl ArgmaxOut {
+    pub fn new(dims: [usize; 3], classes: usize) -> ArgmaxOut {
+        ArgmaxOut {
+            labels: vec![0u8; dims[0] * dims[1] * dims[2]],
+            dims,
+            classes,
+            strip: (0, dims[1], dims[1]),
+        }
+    }
+}
+
+impl RowOut for ArgmaxOut {
+    fn start_strip(&mut self, lo: usize, hi: usize, held: usize) -> Result<()> {
+        self.strip = (lo, hi, held);
+        Ok(())
+    }
+
+    fn row(&mut self, r: usize, cur: &[f32], _prev: Option<&[f32]>) -> Result<()> {
+        let t = Instant::now();
+        let [_, d1, d2] = self.dims;
+        let (lo, hi, held) = self.strip;
+        let plane = (held - lo) * d2;
+        let own = (hi - lo) * d2;
+        let dst = &mut self.labels[(r * d1 + lo) * d2..][..own];
+        argmax_into(cur, self.classes, plane, dst);
+        timing::add(Stage::Argmax, t);
+        Ok(())
+    }
+}
+
+/// The sum of the window weights at every index of each axis of the volume
+/// (`dims`), under `plan`: the voxel at `(a, b, c)` weighs
+/// `sums[0][a] · sums[1][b] · sums[2][c]`, because the windows form a grid
+/// and the weight is a product of one profile per axis. Only true without a
+/// floor (nnU-Net's plan; MONAI's clamps the product).
+pub fn weight_sums(plan: &WindowPlan, dims: [usize; 3]) -> [Vec<f32>; 3] {
+    debug_assert!(plan.floor == 0.0, "weight sums need a plan without a floor");
+    std::array::from_fn(|a| {
+        (0..dims[a])
+            .map(|v| {
+                let g = v + plan.off[a];
+                plan.starts[a]
+                    .iter()
+                    .filter(|&&s| g >= s && g < s + plan.patch[a])
+                    .map(|&s| plan.profiles[a][g - s] as f64)
+                    .sum::<f64>() as f32
+            })
+            .collect()
+    })
 }
 
 /// Memory the logit accumulator may take before the volume is split into
@@ -291,15 +438,35 @@ pub fn predict(
     step_frac: f64,
     hooks: &dyn InferHooks,
 ) -> Result<Vec<u8>> {
-    let t = Instant::now();
-    let inv_std = 1.0 / cfg.std.max(1e-8);
-    let normalized: Vec<f32> = vol
-        .par_iter()
-        .map(|&v| (v.clamp(cfg.clip_lo, cfg.clip_hi) - cfg.mean) * inv_std)
-        .collect();
-    timing::add(Stage::Normalize, t);
+    let mut out = ArgmaxOut::new(dims, classes);
     let plan = nnunet_plan(dims, cfg.patch_size, step_frac);
-    predict_plan(&normalized, dims, classes, &plan, acc_budget(), hooks)
+    predict_into(vol, dims, classes, cfg, &plan, hooks, &mut out)?;
+    Ok(out.labels)
+}
+
+/// [`predict`] under `plan` (nnU-Net's, [`nnunet_plan`]), the finished rows
+/// handed to `out` rather than reduced to their argmax.
+pub fn predict_into(
+    vol: &[f32],
+    dims: [usize; 3],
+    classes: usize,
+    cfg: &ModelConfig,
+    plan: &WindowPlan,
+    hooks: &dyn InferHooks,
+    out: &mut dyn RowOut,
+) -> Result<()> {
+    let t = Instant::now();
+    let normalized = normalize(vol, cfg);
+    timing::add(Stage::Normalize, t);
+    predict_plan_into(&normalized, dims, classes, plan, acc_budget(), hooks, out)
+}
+
+/// The volume clipped and normalized with `cfg`'s constants.
+pub fn normalize(vol: &[f32], cfg: &ModelConfig) -> Vec<f32> {
+    let inv_std = 1.0 / cfg.std.max(1e-8);
+    vol.par_iter()
+        .map(|&v| (v.clamp(cfg.clip_lo, cfg.clip_hi) - cfg.mean) * inv_std)
+        .collect()
 }
 
 /// Run a sliding-window pass described by `plan` over an already
@@ -312,32 +479,65 @@ pub fn predict_plan(
     budget: usize,
     hooks: &dyn InferHooks,
 ) -> Result<Vec<u8>> {
-    let [d0, d1, d2] = dims;
+    let mut out = ArgmaxOut::new(dims, classes);
+    predict_plan_into(vol, dims, classes, plan, budget, hooks, &mut out)?;
+    Ok(out.labels)
+}
+
+/// [`predict_plan`], the finished rows handed to `out`.
+pub fn predict_plan_into(
+    vol: &[f32],
+    dims: [usize; 3],
+    classes: usize,
+    plan: &WindowPlan,
+    budget: usize,
+    hooks: &dyn InferHooks,
+    out: &mut dyn RowOut,
+) -> Result<()> {
+    let [_, d1, d2] = dims;
     let [p0, p1, p2] = plan.patch;
     if classes > u8::MAX as usize + 1 {
         bail!("too many classes for u8 labels");
     }
+    // What the ring holds per voxel: the classes, or the features the head
+    // reads.
+    let head = hooks.head();
+    let channels = match head {
+        Some(h) => {
+            if h.classes != classes || h.w.len() != h.classes * h.channels {
+                bail!(
+                    "the head maps {} channels to {} classes, expected {classes}",
+                    h.channels,
+                    h.classes
+                );
+            }
+            if plan.floor != 0.0 {
+                bail!("a feature ring needs window weights without a floor");
+            }
+            h.channels
+        }
+        None => classes,
+    };
+    let halo = out.halo();
     // Strip height along axis 1 that keeps the ring within the budget.
-    let per_row = classes * p0 * d2 * std::mem::size_of::<f32>();
-    let strip = (budget / per_row.max(1)).clamp(1, d1.max(1));
-    let strips: Vec<(usize, usize)> = (0..d1)
+    let per_row = channels * (p0 + 1) * d2 * std::mem::size_of::<f32>();
+    let strip = (budget / per_row.max(1))
+        .saturating_sub(halo)
+        .clamp(1, d1.max(1));
+    // Each strip: the rows it owns and the rows it holds (with the halo).
+    let strips: Vec<(usize, usize, usize)> = (0..d1)
         .step_by(strip)
-        .map(|lo| (lo, (lo + strip).min(d1)))
+        .map(|lo| {
+            let hi = (lo + strip).min(d1);
+            (lo, hi, (hi + halo).min(d1))
+        })
         .collect();
-    // Which windows cross each strip (by their axis-1 start).
-    let crosses = |s1: usize, (lo, hi): (usize, usize)| -> bool {
+    // Which windows cross each strip's held rows (by their axis-1 start).
+    let crosses = |s1: usize, (lo, _, held): (usize, usize, usize)| -> bool {
         let v_lo = s1.saturating_sub(plan.off[1]);
         let v_hi = (s1 + p1).saturating_sub(plan.off[1]).min(d1);
-        v_lo < hi && v_hi > lo
+        v_lo < held && v_hi > lo
     };
-    let total_tiles: usize = strips
-        .iter()
-        .map(|&st| {
-            plan.starts[0].len()
-                * plan.starts[1].iter().filter(|&&s1| crosses(s1, st)).count()
-                * plan.starts[2].len()
-        })
-        .sum();
 
     // Every tile, in the order the windows run: by strip, then along the
     // three axes. The accumulation below follows this order, so every
@@ -358,9 +558,15 @@ pub fn predict_plan(
             })
         })
         .collect();
-    debug_assert_eq!(order.len(), total_tiles);
-
-    let mut labels = vec![0u8; d0 * d1 * d2];
+    let sums = head.map(|_| weight_sums(plan, dims));
+    let ring = Ring {
+        strips: &strips,
+        dims,
+        channels,
+        plan,
+        hooks,
+        head: head.zip(sums.as_ref()),
+    };
     if hooks.overlaps() && order.len() > 1 {
         // The network runs elsewhere: a second thread extracts and forwards
         // the windows in order and sends their logits over, at most two
@@ -404,57 +610,39 @@ pub fn predict_plan(
                 timing::add(Stage::Wait, t);
                 r
             };
-            run_tiles(
-                &order,
-                &strips,
-                dims,
-                classes,
-                plan,
-                hooks,
-                &mut labels,
-                &mut |_, _, take| {
-                    let mut seen = 0;
-                    while seen < classes {
-                        let (c0, piece) = next()?;
-                        let n = piece.len() / (p0 * p1 * p2).max(1);
-                        take(c0, Cow::Owned(piece))?;
-                        seen += n.max(1);
-                    }
-                    Ok(())
-                },
-            )
+            ring.run(&order, out, &mut |_, _, take| {
+                let mut seen = 0;
+                while seen < channels {
+                    let (c0, piece) = next()?;
+                    let n = piece.len() / (p0 * p1 * p2).max(1);
+                    take(c0, Cow::Owned(piece))?;
+                    seen += n.max(1);
+                }
+                Ok(())
+            })
         })?;
     } else {
         let mut patch = vec![0f32; p0 * p1 * p2];
-        run_tiles(
-            &order,
-            &strips,
-            dims,
-            classes,
-            plan,
-            hooks,
-            &mut labels,
-            &mut |origin, _, take| {
-                let t = Instant::now();
-                extract_patch(vol, dims, plan, origin, &mut patch);
-                timing::add(Stage::Extract, t);
-                let t = Instant::now();
-                let mut in_sink = 0u64;
-                let r = hooks.forward_classes(&patch, &mut |c0, piece| {
-                    let ts = Instant::now();
-                    let r = take(c0, piece);
-                    in_sink += ts.elapsed().as_nanos() as u64;
-                    r
-                });
-                timing::add_ns(
-                    Stage::Forward,
-                    (t.elapsed().as_nanos() as u64).saturating_sub(in_sink),
-                );
+        ring.run(&order, out, &mut |origin, _, take| {
+            let t = Instant::now();
+            extract_patch(vol, dims, plan, origin, &mut patch);
+            timing::add(Stage::Extract, t);
+            let t = Instant::now();
+            let mut in_sink = 0u64;
+            let r = hooks.forward_classes(&patch, &mut |c0, piece| {
+                let ts = Instant::now();
+                let r = take(c0, piece);
+                in_sink += ts.elapsed().as_nanos() as u64;
                 r
-            },
-        )?;
+            });
+            timing::add_ns(
+                Stage::Forward,
+                (t.elapsed().as_nanos() as u64).saturating_sub(in_sink),
+            );
+            r
+        })?;
     }
-    Ok(labels)
+    Ok(())
 }
 
 /// Where the logits of tile `origin` (of strip index `strip`) come from:
@@ -462,165 +650,260 @@ pub fn predict_plan(
 type TileSource<'a> = dyn FnMut([usize; 3], usize, &mut dyn FnMut(usize, Cow<'_, [f32]>) -> Result<()>) -> Result<()>
     + 'a;
 
-/// The accumulation over the tiles of `order`: a ring per strip, rows
-/// finalized to labels as soon as no later window reaches them.
-#[allow(clippy::too_many_arguments)]
-fn run_tiles(
-    order: &[(usize, [usize; 3])],
-    strips: &[(usize, usize)],
+/// The accumulation over the tiles: a ring per strip, rows handed to a
+/// [`RowOut`] as soon as no later window reaches them.
+struct Ring<'a> {
+    /// `(lo, hi, held)` per strip (see [`RowOut::start_strip`]).
+    strips: &'a [(usize, usize, usize)],
     dims: [usize; 3],
-    classes: usize,
-    plan: &WindowPlan,
-    hooks: &dyn InferHooks,
-    labels: &mut [u8],
-    source: &mut TileSource<'_>,
-) -> Result<()> {
-    let [d0, d1, d2] = dims;
-    let [p0, p1, p2] = plan.patch;
-    let ppp = p0 * p1 * p2;
-    let total_tiles = order.len();
-    let mut done_tiles = 0usize;
-    let mut tiles = order.iter().peekable();
-    for (si, &(y_lo, y_hi)) in strips.iter().enumerate() {
-        let h = y_hi - y_lo;
-        let plane = h * d2;
-        let win = p0;
-        let mut acc = vec![0f32; win * classes * plane];
-        let mut finalized = 0usize;
-        let finalize_rows = |acc: &mut [f32], labels: &mut [u8], from: usize, to: usize| {
-            // argmax per voxel of rows [from, to), then zero the slots.
-            let t = Instant::now();
-            let rows: Vec<(usize, Vec<u8>)> = (from..to)
-                .into_par_iter()
-                .map(|r| {
-                    let base = (r % win) * classes * plane;
-                    (
-                        r,
-                        argmax_row(&acc[base..base + classes * plane], classes, plane),
-                    )
-                })
-                .collect();
-            for (r, out) in &rows {
-                for y in 0..h {
-                    let dst = (r * d1 + y_lo + y) * d2;
-                    labels[dst..dst + d2].copy_from_slice(&out[y * d2..(y + 1) * d2]);
-                }
-            }
-            // The finalized rows' slots zeroed for the rows that come next,
-            // in parallel (a slot of the 117-class model at 3 mm is a dozen
-            // megabytes). At most `win` rows are open, so they are
-            // distinct slots.
-            let mut clear = vec![false; win];
-            for (r, _) in &rows {
-                clear[r % win] = true;
-            }
-            acc.par_chunks_mut(classes * plane)
-                .zip(clear.par_iter())
-                .for_each(|(slot, &c)| {
-                    if c {
-                        slot.fill(0.0);
+    /// Values per voxel in the ring: the classes, or the head's channels.
+    channels: usize,
+    plan: &'a WindowPlan,
+    hooks: &'a dyn InferHooks,
+    /// The feature ring's head and the weight sums of the volume's axes.
+    head: Option<(&'a LinearHead, &'a [Vec<f32>; 3])>,
+}
+
+impl Ring<'_> {
+    fn run(
+        &self,
+        order: &[(usize, [usize; 3])],
+        out: &mut dyn RowOut,
+        source: &mut TileSource<'_>,
+    ) -> Result<()> {
+        let [d0, _, d2] = self.dims;
+        let [p0, p1, p2] = self.plan.patch;
+        let plan = self.plan;
+        let channels = self.channels;
+        let ppp = p0 * p1 * p2;
+        let total_tiles = order.len();
+        let mut done_tiles = 0usize;
+        let mut tiles = order.iter().peekable();
+        // One slot more than the patch is tall: the last finished row stays
+        // put until the next one is finished (see the module notes).
+        let win = p0 + 1;
+        for (si, &(lo, hi, held)) in self.strips.iter().enumerate() {
+            let plane = (held - lo) * d2;
+            let slot_len = channels * plane;
+            let mut acc = vec![0f32; win * slot_len];
+            // The feature ring's logits of the last two rows, in turn.
+            let classes = self.head.map_or(0, |(h, _)| h.classes);
+            let mut logits = [vec![0f32; classes * plane], vec![0f32; classes * plane]];
+            out.start_strip(lo, hi, held)?;
+            let mut finalized = 0usize;
+            let mut finalize = |acc: &mut [f32], to: usize, finalized: &mut usize| -> Result<()> {
+                while *finalized < to {
+                    let r = *finalized;
+                    let slot = |r: usize| (r % win) * slot_len;
+                    match self.head {
+                        None => {
+                            let (a, b) = (slot(r), r.checked_sub(1).map(slot));
+                            let cur = &acc[a..a + slot_len];
+                            let prev = b.map(|b| &acc[b..b + slot_len]);
+                            out.row(r, cur, prev)?;
+                        }
+                        Some((head, sums)) => {
+                            let t = Instant::now();
+                            let [even, odd] = &mut logits;
+                            let (cur, prev) = if r.is_multiple_of(2) {
+                                (even, odd)
+                            } else {
+                                (odd, even)
+                            };
+                            let a = slot(r);
+                            apply_head(
+                                head,
+                                &acc[a..a + slot_len],
+                                plane,
+                                sums,
+                                r,
+                                (lo, held),
+                                cur,
+                            );
+                            timing::add(Stage::RingHead, t);
+                            out.row(r, &cur[..], (r > 0).then_some(&prev[..]))?;
+                        }
                     }
-                });
-            timing::add(Stage::Argmax, t);
-        };
-        while let Some(&&(tsi, origin)) = tiles.peek() {
-            if tsi != si {
-                break;
-            }
-            tiles.next();
-            let [s0, s1, s2] = origin;
-            // Rows strictly below this tile row's start receive no more writes.
-            let tile_lo = s0.saturating_sub(plan.off[0]);
-            if tile_lo > finalized {
-                let to = tile_lo.min(d0);
-                finalize_rows(&mut acc, labels, finalized, to);
-                finalized = to;
-            }
-            let tile = Tile {
-                origin: [s0, s1, s2],
-                off: plan.off,
-                dims,
-                patch: plan.patch,
-                classes,
-                rows: (y_lo, y_hi),
-            };
-            let mut seen = 0usize;
-            let acc_ptr = SendPtr(acc.as_mut_ptr());
-            source(origin, si, &mut |c0, piece| {
-                if piece.len() % ppp.max(1) != 0 || c0 != seen {
-                    bail!(
-                        "model returned logits for classes from {c0} ({} values), expected from {seen}",
-                        piece.len()
-                    );
-                }
-                let n = piece.len() / ppp.max(1);
-                if c0 + n > classes {
-                    bail!("model returned {} classes, expected {classes}", c0 + n);
-                }
-                let t = Instant::now();
-                (0..p0).into_par_iter().for_each(|pz| {
-                    let z = s0 + pz;
-                    if z < plan.off[0] || z >= plan.off[0] + d0 {
-                        return;
+                    // Row r-1 is read for the last time: its slot is zeroed
+                    // for the row that comes into it.
+                    if let Some(b) = r.checked_sub(1).map(slot) {
+                        acc[b..b + slot_len]
+                            .par_chunks_mut(1 << 16)
+                            .for_each(|c| c.fill(0.0));
                     }
-                    let slot = (z - plan.off[0]) % win;
-                    // SAFETY: each pz maps to its own ring slot (the
-                    // patch is at most `win` rows tall), so the slices
-                    // written in parallel are disjoint.
-                    let acc = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            acc_ptr.get().add(slot * classes * plane),
-                            classes * plane,
-                        )
-                    };
-                    tile.accumulate_row(
-                        acc,
-                        &piece,
-                        c0..c0 + n,
-                        pz,
-                        plan.profiles[0][pz],
-                        &plan.profiles[1],
-                        &plan.profiles[2],
-                        plan.floor,
-                    );
-                });
-                timing::add(Stage::Accumulate, t);
-                seen += n;
+                    *finalized += 1;
+                }
                 Ok(())
-            })?;
-            timing::tile();
-            if seen != classes {
-                bail!("model returned {seen} classes, expected {classes}");
+            };
+            while let Some(&&(tsi, origin)) = tiles.peek() {
+                if tsi != si {
+                    break;
+                }
+                tiles.next();
+                let [s0, s1, s2] = origin;
+                // Rows strictly below this tile row's start receive no more writes.
+                let tile_lo = s0.saturating_sub(plan.off[0]).min(d0);
+                finalize(&mut acc, tile_lo, &mut finalized)?;
+                let tile = Tile {
+                    origin: [s0, s1, s2],
+                    off: plan.off,
+                    dims: self.dims,
+                    patch: plan.patch,
+                    classes: channels,
+                    rows: (lo, held),
+                };
+                let mut seen = 0usize;
+                let acc_ptr = SendPtr(acc.as_mut_ptr());
+                source(origin, si, &mut |c0, piece| {
+                    if piece.len() % ppp.max(1) != 0 || c0 != seen {
+                        bail!(
+                            "model returned logits for classes from {c0} ({} values), expected from {seen}",
+                            piece.len()
+                        );
+                    }
+                    let n = piece.len() / ppp.max(1);
+                    if c0 + n > channels {
+                        bail!("model returned {} classes, expected {channels}", c0 + n);
+                    }
+                    let t = Instant::now();
+                    (0..p0).into_par_iter().for_each(|pz| {
+                        let z = s0 + pz;
+                        if z < plan.off[0] || z >= plan.off[0] + d0 {
+                            return;
+                        }
+                        let slot = (z - plan.off[0]) % win;
+                        // SAFETY: each pz maps to its own ring slot (the
+                        // patch is at most `win - 1` rows tall), so the
+                        // slices written in parallel are disjoint.
+                        let acc = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                acc_ptr.get().add(slot * slot_len),
+                                slot_len,
+                            )
+                        };
+                        tile.accumulate_row(
+                            acc,
+                            &piece,
+                            c0..c0 + n,
+                            pz,
+                            plan.profiles[0][pz],
+                            &plan.profiles[1],
+                            &plan.profiles[2],
+                            plan.floor,
+                        );
+                    });
+                    timing::add(Stage::Accumulate, t);
+                    seen += n;
+                    Ok(())
+                })?;
+                timing::tile();
+                if seen != channels {
+                    bail!("model returned {seen} classes, expected {channels}");
+                }
+                done_tiles += 1;
+                if !self.hooks.tile_done(done_tiles, total_tiles) {
+                    bail!("cancelled");
+                }
             }
-            done_tiles += 1;
-            if !hooks.tile_done(done_tiles, total_tiles) {
-                bail!("cancelled");
-            }
+            finalize(&mut acc, d0, &mut finalized)?;
         }
-        finalize_rows(&mut acc, labels, finalized, d0);
+        Ok(())
     }
-    Ok(())
+}
+
+/// The logit sums of one finished row of a feature ring:
+/// `logits[c][v] = Σ_k w[c][k] · features[k][v] + b[c] · W(v)`, `W(v)` the
+/// sum of the window weights at voxel `v`, so the row is the one a ring of
+/// logits would have held (the bias was added once per window, with the
+/// window's weight). `features` is `[channels][plane]`, `plane` the held
+/// rows `rows` of axis 1 times `d2`, at row `r` of axis 0.
+#[allow(clippy::too_many_arguments)]
+fn apply_head(
+    head: &LinearHead,
+    features: &[f32],
+    plane: usize,
+    sums: &[Vec<f32>; 3],
+    r: usize,
+    rows: (usize, usize),
+    logits: &mut [f32],
+) {
+    let (m, k, n) = (head.classes, head.channels, plane);
+    debug_assert_eq!(features.len(), k * n);
+    debug_assert_eq!(logits.len(), m * n);
+    // SAFETY: the three buffers are row-major `[m][k]`, `[k][n]` and
+    // `[m][n]`, as long as the strides say, and `logits` is not aliased.
+    unsafe {
+        gemm::gemm(
+            m,
+            n,
+            k,
+            logits.as_mut_ptr(),
+            1,
+            n as isize,
+            false,
+            head.w.as_ptr(),
+            1,
+            k as isize,
+            features.as_ptr(),
+            1,
+            n as isize,
+            0.0f32,
+            1.0f32,
+            false,
+            false,
+            false,
+            crate::nn::linalg::parallelism(),
+        );
+    }
+    let w0 = sums[0][r];
+    let (lo, held) = rows;
+    // The weight sum of each voxel of the plane, once for every class.
+    let wsum: Vec<f32> = (lo..held)
+        .flat_map(|y| {
+            let wy = w0 * sums[1][y];
+            sums[2].iter().map(move |&wx| wy * wx)
+        })
+        .collect();
+    debug_assert_eq!(wsum.len(), n);
+    logits
+        .par_chunks_mut(n)
+        .zip(head.b.par_iter())
+        .for_each(|(row, &b)| {
+            for (l, &w) in row.iter_mut().zip(&wsum) {
+                *l += b * w;
+            }
+        });
 }
 
 /// The class with the largest sum at each voxel of one accumulator row
-/// (`[classes][plane]`); the first such class on a tie, as a scan in class
-/// order that replaces only on `>` gives. The running best is kept per
-/// voxel and the classes are read one after another, each a contiguous
-/// stretch, rather than all the classes of one voxel at a stride of a
-/// plane.
-fn argmax_row(acc: &[f32], classes: usize, plane: usize) -> Vec<u8> {
-    let mut best = vec![0u8; plane];
-    let mut best_v = vec![f32::NEG_INFINITY; plane];
-    for c in 0..classes {
-        let row = &acc[c * plane..(c + 1) * plane];
-        for ((b, bv), &a) in best.iter_mut().zip(best_v.iter_mut()).zip(row) {
-            if a > *bv {
-                *bv = a;
-                *b = c as u8;
+/// (`[classes][plane]`), for the first `out.len()` voxels; the first such
+/// class on a tie, as a scan in class order that replaces only on `>`
+/// gives. The running best is kept per voxel and the classes are read one
+/// after another, each a contiguous stretch, rather than all the classes
+/// of one voxel at a stride of a plane; pieces of the row run in parallel.
+fn argmax_into(acc: &[f32], classes: usize, plane: usize, out: &mut [u8]) {
+    const PIECE: usize = 4096;
+    out.par_chunks_mut(PIECE).enumerate().for_each(|(i, best)| {
+        let v0 = i * PIECE;
+        let mut best_v = vec![f32::NEG_INFINITY; best.len()];
+        best.fill(0);
+        for c in 0..classes {
+            let row = &acc[c * plane + v0..][..best.len()];
+            for ((b, bv), &a) in best.iter_mut().zip(best_v.iter_mut()).zip(row) {
+                if a > *bv {
+                    *bv = a;
+                    *b = c as u8;
+                }
             }
         }
-    }
-    best
+    });
+}
+
+#[cfg(test)]
+fn argmax_row(acc: &[f32], classes: usize, plane: usize) -> Vec<u8> {
+    let mut out = vec![0u8; plane];
+    argmax_into(acc, classes, plane, &mut out);
+    out
 }
 
 /// Copy the patch at padded-grid `origin` out of the volume, filling

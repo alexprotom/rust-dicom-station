@@ -41,6 +41,9 @@ pub struct RunOptions {
     pub device: DevicePref,
     /// For a model of several sub-models, which ones to run (`None`: all).
     pub parts: Option<Vec<bool>>,
+    /// How an nnU-Net model's labels reach the scan's grid (the exact
+    /// export unless told otherwise); the other families are unaffected.
+    pub export: autoseg::Export,
 }
 
 impl AutoModel {
@@ -249,6 +252,7 @@ impl AutoModel {
                 &NnOptions {
                     device: opts.device,
                     parts: opts.parts.clone(),
+                    export: opts.export,
                 },
                 root,
                 progress,

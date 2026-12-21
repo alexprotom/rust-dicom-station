@@ -661,6 +661,7 @@ impl ViewerApp {
         let opts = zoo::RunOptions {
             device: d.device,
             parts: (!d.parts.is_empty()).then(|| d.parts.clone()),
+            export: Default::default(),
         };
         let phases = if d.output.phases {
             match self.phase_inputs(slot) {

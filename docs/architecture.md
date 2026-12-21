@@ -1012,9 +1012,11 @@ crates/            the workspace's library crates; lib.rs re-exports their
       tasks.rs          the 26 catalogue tasks, generated from upstream's tables
       post.rs           body and vertebrae_pp post-processing
       classes.rs        117-class tables (v2, v3), organ colours by name
-      config.rs         nnU-Net plans.json parsing, both formats, inherits_from
+      config.rs         nnU-Net plans.json parsing, both formats, inherits_from,
+                        2.9.0's per-stage class lists
       weights.rs        which models exist, where they are published, the
-                        release-zip unpacking (folds, two trainings per zip)
+                        release-zip unpacking (folds, two trainings per zip,
+                        .pth or 2.9.0's .safetensors checkpoints)
       kept.rs           KeepNetworks: built networks kept across the phases
                         of one run while the guard lives, released after
       cpu.rs            CPU conv engine (im2col + SIMD GEMM conv3d with any
@@ -1024,8 +1026,13 @@ crates/            the workspace's library crates; lib.rs re-exports their
       gpu.rs            wgpu forward via burn (cargo feature `gpu`); the
                         convolutions as im2col + matmul, not burn's direct kernel
       preprocess.rs     resampling to the model grid and back (scipy conventions)
-      infer.rs          nnU-Net and MONAI sliding windows, streaming argmax in
-                        strips under a memory budget
+      infer.rs          nnU-Net and MONAI sliding windows, streamed in strips
+                        under a memory budget, finished rows handed to a
+                        RowOut (argmax on the model grid, or the export); the
+                        feature ring (decoder features + head per row)
+      export.rs         exact export: scores interpolated onto the scan grid,
+                        argmax there, two rows at a time (nnU-Net 2.9.0's
+                        streaming predictor, arXiv:2611.27630)
       timing.rs         RDS_AUTOSEG_TIMES: wall time per stage of a run, on stderr
 
     unet2d/           lungmask: 2-D U-Net (burn, and a burn-free CPU path),

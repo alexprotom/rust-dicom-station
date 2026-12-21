@@ -883,6 +883,7 @@ fn auto_segment(
     let opts = zoo::RunOptions {
         device: prm.device.pref(),
         parts,
+        export: Default::default(),
     };
     let tg263 = prm.tg263;
     let run = move |vol: &crate::volume::Volume, p: &Progress| -> Result<Made> {

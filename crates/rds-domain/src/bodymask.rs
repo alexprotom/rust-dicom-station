@@ -358,6 +358,7 @@ pub fn contour_body(
             &NnOptions {
                 device: params.device,
                 parts: None,
+                export: Default::default(),
             },
             root,
             (0.0, 0.70),

@@ -242,10 +242,13 @@ See [Building from source](#building-from-source) below.
   colon, KiTS, BTCV, SegTHOR), MRSegmentator, lungmask, MONAI's whole-body
   SegResNet, CT-FM, VISTA-3D and NV-Segment-CTMR, plus nnU-Net v2 model
   folders of your own (3-D, one input channel, a plain or residual-encoder
-  U-Net); official weights converted without Python, a
-  SIMD CPU engine or a wgpu GPU path (no CUDA), TG-263 names on request;
-  mean Dice 0.9995 against TotalSegmentator, lungmask identical voxel for
-  voxel.
+  U-Net, trained with any nnU-Net v2 up to 2.9.0); official weights
+  converted without Python, a SIMD CPU engine or a wgpu GPU path (no CUDA),
+  TG-263 names on request; nnU-Net 2.9.0's streaming inference (the class
+  scores interpolated onto the scan's own grid row by row, never held for
+  the whole volume, and summed as the network's last features when classes
+  outnumber them); mean Dice 0.9995 against TotalSegmentator (its
+  nearest-neighbour export), lungmask identical voxel for voxel.
 * **Prompt segmentation** - SegVol rebuilt natively: box, click or free-text
   prompts ("liver", "tumor") for the structures no fixed-class model covers.
 * **Slice propagation** - MedSAM2 (SAM 2.1 with its memory bank) and

@@ -483,6 +483,7 @@ fn dice_rows(
     let ro = RunOptions {
         device: opts.device,
         parts: None,
+        export: Default::default(),
     };
     let ct = like(
         sct,

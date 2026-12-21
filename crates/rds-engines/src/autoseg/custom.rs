@@ -3,13 +3,17 @@
 //!
 //! What is accepted is one training folder as nnU-Net v2 writes it
 //! (`<trainer>__<plans>__<configuration>/` with `plans.json`,
-//! `dataset.json` and `fold_<k>/checkpoint_final.pth`), or the dataset
+//! `dataset.json` and `fold_<k>/checkpoint_final.pth`, or
+//! `checkpoint_final.safetensors` from nnU-Net 2.9.0 on), or the dataset
 //! folder above it when it holds exactly one training. The network must be
 //! one this engine assembles (a 3-D plain or residual-encoder U-Net) and
 //! take one input channel; its classes are `dataset.json`'s labels. Every
 //! fold found is ensembled. The image is read the way TotalSegmentator's
-//! models are trained, reoriented to [S, A, R]; a model trained on other
-//! orientations relies on its mirroring augmentation.
+//! models are trained, reoriented to [S, A, R]: the array nnU-Net 2.9.0's
+//! default reader gives a new dataset (`SimpleITKIOWithReorient`, RAS: its
+//! array axes are S, A, R) and its nibabel one does; a model trained on the
+//! stored order of other orientations (`SimpleITKIO`, the default before
+//! 2.9.0) relies on its mirroring augmentation.
 //!
 //! The folder is only read: the converted weights go to the model folder's
 //! `custom/<key>/`. Registered tasks live for the rest of the process (the
@@ -142,12 +146,12 @@ pub fn describe(dir: &Path) -> Result<FolderInfo> {
     let mut folds: Vec<u8> = (0..10u8)
         .filter(|f| {
             let d = training.join(format!("fold_{f}"));
-            d.join("checkpoint_final.pth").is_file() || d.join("checkpoint_best.pth").is_file()
+            super::weights::fold_checkpoint(&d).is_some()
         })
         .collect();
     folds.sort();
     if folds.is_empty() {
-        bail!("{}: no fold_<k>/checkpoint_final.pth", training.display());
+        bail!("{}: no fold_<k>/checkpoint_final", training.display());
     }
     if folds != (0..folds.len() as u8).collect::<Vec<_>>() {
         bail!(
@@ -344,6 +348,19 @@ mod tests {
         // Registering again hands out the same row.
         let again = register(&[root]);
         assert_eq!(*again[0].1.as_ref().unwrap(), key);
+    }
+
+    #[test]
+    fn a_folder_trained_with_nnunet_2_9_is_read() {
+        // Its checkpoints are safetensors files.
+        let root = folder("Dataset046_St", r#"{"background": 0, "a": 1}"#, &[]);
+        let t = root.join("nnUNetTrainer__nnUNetPlans__3d_fullres");
+        for f in 0..2 {
+            let d = t.join(format!("fold_{f}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("checkpoint_final.safetensors"), b"").unwrap();
+        }
+        assert_eq!(describe(&root).unwrap().folds, [0, 1]);
     }
 
     #[test]

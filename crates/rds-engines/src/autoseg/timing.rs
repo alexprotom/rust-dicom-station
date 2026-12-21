@@ -9,7 +9,7 @@
 //! normalization, and inside the sliding window the patch extraction, the
 //! network (on the GPU this includes the readback of the logits, which is
 //! where the device's work is waited for), the weighted accumulation, the
-//! argmax, and, when the network runs on a thread of its own, the time the
+//! head of a feature ring, the argmax or the export onto the scan grid, and, when the network runs on a thread of its own, the time the
 //! accumulating thread waited for it; then the merge of the parts, the
 //! post-processing and the map back to the scan. The network's time is
 //! split further: on the CPU into the convolutions, the norms with their
@@ -45,7 +45,9 @@ pub enum Stage {
     CpuUp,
     CpuHead,
     Accumulate,
+    RingHead,
     Argmax,
+    Export,
     Wait,
     Merge,
     Post,
@@ -53,7 +55,7 @@ pub enum Stage {
 }
 
 impl Stage {
-    const ALL: [Stage; 19] = [
+    const ALL: [Stage; 21] = [
         Stage::Prepare,
         Stage::Device,
         Stage::Resample,
@@ -68,7 +70,9 @@ impl Stage {
         Stage::CpuUp,
         Stage::CpuHead,
         Stage::Accumulate,
+        Stage::RingHead,
         Stage::Argmax,
+        Stage::Export,
         Stage::Wait,
         Stage::Merge,
         Stage::Post,
@@ -91,7 +95,9 @@ impl Stage {
             Stage::CpuUp => "  of which CPU: upsampling, concat",
             Stage::CpuHead => "  of which CPU: head",
             Stage::Accumulate => "window: weighted accumulation",
+            Stage::RingHead => "window: head on the summed features",
             Stage::Argmax => "window: argmax",
+            Stage::Export => "window: scores onto the scan grid",
             Stage::Wait => "window: waiting for the network",
             Stage::Merge => "merge parts",
             Stage::Post => "post-processing",
@@ -100,7 +106,7 @@ impl Stage {
     }
 }
 
-static NS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+static NS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
 static TILES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `RDS_AUTOSEG_TIMES` is set (read once).

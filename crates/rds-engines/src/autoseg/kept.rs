@@ -48,6 +48,9 @@ pub(super) enum Nets {
 pub(super) struct PartNets {
     pub classes: usize,
     pub nets: Nets,
+    /// The folds' heads as one, when the sliding window sums the features
+    /// they read rather than the logits (`infer`'s feature ring).
+    pub head: Option<super::infer::LinearHead>,
     /// The weights' size in bytes, for [`KEEP_BYTES`].
     pub bytes: usize,
 }
@@ -178,6 +181,7 @@ mod tests {
         Ok(PartNets {
             classes: 2,
             nets: Nets::Cpu(Vec::new()),
+            head: None,
             bytes: 1,
         })
     }
@@ -186,6 +190,7 @@ mod tests {
         Ok(PartNets {
             classes: 2,
             nets: Nets::Cpu(Vec::new()),
+            head: None,
             bytes: KEEP_BYTES / 2 + 1,
         })
     }
