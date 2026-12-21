@@ -11,6 +11,9 @@
 //! * Parallel rows give exactly what one row after the other gives.
 //! * A batch runs once per matching subfolder and puts the tables together.
 //! * Register by structures: two studies aligned on their targets alone.
+//! * Body estimates: the step wires and checks, and a run with downloads
+//!   off stops at it with the weights it needs named (the estimator itself
+//!   is checked against its reference in the engine's tests).
 
 mod common;
 
@@ -936,6 +939,32 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+#[test]
+fn the_body_estimates_step_names_the_weights_it_lacks() {
+    let dir = common::target_dir("test_workflow_steps_body");
+    let folder = phantom(&dir, "plan", 0.0);
+    let mut wf = Workflow::new("body");
+    let a = wf.add(load(&folder), "Plan", [0.0, 0.0]);
+    let s = wf.add(Op::SelectImage(SelectImage::default()), "", [200.0, 0.0]);
+    let b = wf.add(Op::BodyEstimate(BodyEstimate::default()), "", [400.0, 0.0]);
+    wf.link(a, 0, s, 0);
+    wf.link(s, 0, b, 0);
+    assert!(wf.check().ok(), "{:?}", wf.check().errors);
+    let wf = Workflow::from_json(&wf.to_json()).expect("reads back");
+    let out = run(&wf, &options(&dir, &wf));
+    assert!(!out.ok(), "no weights, no estimate");
+    let why = format!(
+        "{:?} {:?}",
+        out.error,
+        out.records.iter().map(|r| &r.lines).collect::<Vec<_>>()
+    );
+    assert!(
+        why.contains("FennecLens") && why.contains("downloads are off"),
+        "{why}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

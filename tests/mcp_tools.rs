@@ -76,6 +76,7 @@ fn every_tool_has_a_schema_and_a_description() {
         "run_workflow",
         "synthesize_ct",
         "evaluate_sct",
+        "estimate_body",
     ] {
         assert!(names.contains(&must), "{must} is a tool");
     }
@@ -138,6 +139,12 @@ fn the_configuration_rules_are_enforced() {
     );
     assert!(
         e.contains("allow_model_download") || e.contains("weights"),
+        "{e}"
+    );
+    // So does estimate_body, for FennecLens's six models and its package.
+    let e = fail(&mut one, "estimate_body", json!({"dataset": "ds1"}));
+    assert!(
+        e.contains("FennecLens") && e.contains("allow_model_download"),
         "{e}"
     );
     let _ = std::fs::remove_dir_all(&dir);

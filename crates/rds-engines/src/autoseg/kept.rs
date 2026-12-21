@@ -26,7 +26,7 @@ use super::net::UNet;
 /// What a part's networks were built from. Two runs that agree on all of
 /// it can share them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct NetKey {
+pub(crate) struct NetKey {
     /// The sub-model (`ModelSpec::key`).
     pub spec: &'static str,
     /// Its folder: another model folder holds other weights.
@@ -38,14 +38,14 @@ pub(super) struct NetKey {
 }
 
 /// One part's networks, one per fold, on the device they run on.
-pub(super) enum Nets {
+pub(crate) enum Nets {
     Cpu(Vec<UNet>),
     #[cfg(feature = "gpu")]
     Gpu(Vec<super::gpu::GpuNet>),
 }
 
 /// A part ready to run.
-pub(super) struct PartNets {
+pub(crate) struct PartNets {
     pub classes: usize,
     pub nets: Nets,
     /// The folds' heads as one, when the sliding window sums the features
@@ -120,7 +120,7 @@ fn kept() -> std::sync::MutexGuard<'static, Kept> {
 
 /// The networks kept for `key`, or `build`'s, kept when someone asks for
 /// that.
-pub(super) fn get_or_build(
+pub(crate) fn get_or_build(
     key: &NetKey,
     build: impl FnOnce() -> Result<PartNets>,
 ) -> Result<Arc<PartNets>> {

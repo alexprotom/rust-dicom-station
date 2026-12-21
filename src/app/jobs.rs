@@ -1001,6 +1001,14 @@ impl ViewerApp {
             self.on_body_done(slot, result);
         }
         if let Some((slot, done)) = poll_tool_job(
+            &mut self.info.body_job,
+            ctx,
+            "Body estimates",
+            &mut self.error,
+        ) {
+            self.info.body[slot] = Some(done);
+        }
+        if let Some((slot, done)) = poll_tool_job(
             &mut self.synth_job,
             ctx,
             synth_win::SYNTHESIS.name,

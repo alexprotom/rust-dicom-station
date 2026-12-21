@@ -167,7 +167,7 @@ rust-dicom-station
 │   │   a margin per operand and on the result (six patient directions, exact
 │   │   ellipsoids), crop, fill / smooth / prune
 │   ├── Surfaces: contour and mask ▶ meshes (scanline fill, surface nets, smoothing)
-│   ├── Auto-segmentation - one registry of 81 models: TotalSegmentator (nnU-Net)
+│   ├── Auto-segmentation - one registry of 90 models: TotalSegmentator (nnU-Net)
 │   │   CT v2 / v3, MR, body, 26 task models and 17 licensed ones (crop cascade,
 │   │   fold ensembles, post-processing), the nnU-Net v1 tumour models (one fold
 │   │   by HTTP range out of each archive), MRSegmentator, lungmask (2-D U-Net),
@@ -592,7 +592,8 @@ src/
                       so the file holds every frame the run played
     img_info.rs       the Image information module: the geometry, sampling and
                       acquisition of the displayed series (imginfo), what wants
-                      a second look, and what two workspaces disagree about
+                      a second look, and what two workspaces disagree about;
+                      its Body estimates fold (FennecLens, workflow/body.rs)
     dose_est.rs       the Dose analysis module: the dose metrics table of
                       the ticked structures against one dose (physical /
                       effective), recomputed whenever they change
@@ -911,6 +912,10 @@ src/
     posture_mr.rs     an MR (any scan named its own way) predicted from a
                       template; a carried image's soft tissue laid onto
                       the state's contours by structures after the bones
+    body.rs           body estimates: FennecLens on a CT (fennec::lens), the
+                      header's PatientAge / Sex / Weight / Size beside them
+                      (the viewer only), the rows, and the MCP answer (age
+                      capped at "90 or over", no header values)
     graph/            user workflows: the steps above (and the engines, loading,
                       export) as nodes of a graph the user draws and saves
                       (docs/workflows.md)
@@ -931,6 +936,7 @@ src/
       nodes/setup.rs    the 2D/3D registration and positioned copy steps
       nodes/planar.rs   the 2D/2D registration and projection steps
       nodes/posture.rs  the Posture model step
+      nodes/body.rs     the Body estimates step
       store.rs          the user's workflow folder, load / save, the recent
                         list, the examples compiled in
 
@@ -1047,6 +1053,19 @@ crates/            the workspace's library crates; lib.rs re-exports their
                       session (prompt channels, AutoZoom, refinement), the
                       resampling / pooling / box-cover operations it is built
                       from                                                       Seg
+    fennec/           FennecSeg (pure-Rust fennecseg 0.4.0): the nine models
+                      (mod.rs: keys, label tables, hub tags), model.json and
+                      the checkpoint's names (manifest.rs), FennecSeg's own
+                      pipeline around autoseg's ResEnc network: RAS, PyTorch
+                      trilinear, body crop, softmax windows, the export fed a
+                      half-pixel map, 26-connected cleanup (pipeline.rs);
+                      reference.rs the tests against the library's outputs  Seg
+      lens/             FennecLens body estimates: the 1.5 mm grid and the
+                        ~400 measurements (measure.rs, scipy's morphology in
+                        ndimage.rs), fusion.json's trees, ridge, physical and
+                        hybrid models, stackers and "unknown" rules
+                        (fusion.rs), the projections and canvas (image.rs),
+                        ConvNeXt-Tiny on the CPU (convnext.rs)
     synth/            synthetic CT (pure-Rust TotalSynth / ImpactSynth): the
                       apps and their checkpoints (mod.rs), the checkpoint's
                       three namings and the batch-norm fold (layout.rs), the
@@ -1407,6 +1426,9 @@ on Linux):
                                    fold_0.safetensors
   synth/{mr,cbct,mr_cbct,finetune}/CV_0..4.pt + CV_0..4.safetensors
   synth/custom/<key>/CV_k.safetensors    (your checkpoint folders, converted)
+  fennecseg/fennecseg-<name>-v<version>/model.json + weights.safetensors
+  fennecseg/fennecseg-lens-v0.3.0/model.json, fusion.json, image.json,
+                                  image.safetensors
 ```
 
 `models.rs` owns the layout and the inventory behind the model manager;

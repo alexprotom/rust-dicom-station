@@ -3,7 +3,8 @@
 //! lungmask's 2-D U-Net ([`unet2d`]), MONAI's SegResNet family
 //! ([`segresnet`]: the whole-body bundle, CT-FM), VISTA-3D ([`vista3d`]),
 //! SegVol ([`segvol`]), MedSAM2 ([`medsam2`]) and nnInteractive
-//! ([`nninteractive`]); TotalSynth's synthetic CT ([`synth`]); the
+//! ([`nninteractive`]); FennecSeg's compact models and the FennecLens
+//! body estimates ([`fennec`]); TotalSynth's synthetic CT ([`synth`]); the
 //! registry in front of the automatic ones ([`zoo`]); and the
 //! neural-network plumbing they share
 //! ([`nn`]): checkpoint download and conversion, device choice, tensors,
@@ -19,6 +20,7 @@
 //! ...), so nothing that uses them changed.
 
 pub mod autoseg;
+pub mod fennec;
 pub mod medsam2;
 pub mod nn;
 pub mod nninteractive;

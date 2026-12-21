@@ -490,6 +490,22 @@ across them or carrying a dose from one to the other. *Copy* puts the whole
 report on the clipboard; *Read again* re-reads the headers after the files
 on disk have changed.
 
+*Body estimates (FennecLens)*, folded under the report, asks the CT itself
+what its header may not say: the age, sex, weight and height of the adult
+in it, estimated by FennecLens (six FennecSeg segmentation models, about 400
+measurements and a network reading two projections of the scan;
+[body-estimates.md](body-estimates.md)). *▶ Estimate* runs it on the
+workspace's displayed CT (about 500 MB of weights downloaded on the first
+run; about two minutes for a chest CT on a mid-range GPU or a 32-thread CPU,
+more for a whole body); the table puts each estimate
+beside the header's PatientWeight, PatientSize, PatientAge and PatientSex
+(a dash where the header says nothing), with ± the half-width of the
+estimator's 90% interval for weight, height and age, and an answer the estimator
+would rather not give - the scan does not show the body regions it needs,
+or the confidence is below the training cut-off - in amber with the reason
+on its tooltip. *Copy* puts the table on the clipboard. For research and
+groups of patients, not for one patient's care.
+
 ## Playing through slices and phases
 
 Every viewport carries two play buttons in its top-right corner, beside the

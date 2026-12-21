@@ -6,6 +6,7 @@ use std::path::Path;
 
 use super::{Family, Licence, Modality};
 use crate::autoseg::{self, AutosegResult, NnOptions, NnTask, Variant};
+use crate::fennec::{self, FennecModel};
 use crate::nn::device::DevicePref;
 use crate::progress::Progress;
 use crate::segresnet::{self, SegResModel};
@@ -25,6 +26,8 @@ pub enum AutoModel {
     SegRes(SegResModel),
     /// VISTA-3D in its automatic mode.
     Vista(Vista3d),
+    /// One of FennecSeg's compact models.
+    Fennec(FennecModel),
 }
 
 impl PartialEq for AutoModel {
@@ -56,6 +59,7 @@ impl AutoModel {
         v.extend(Lungmask::ALL.map(AutoModel::Lungmask));
         v.extend(SegResModel::ALL.map(AutoModel::SegRes));
         v.extend(Vista3d::ALL.map(AutoModel::Vista));
+        v.extend(FennecModel::ALL.map(AutoModel::Fennec));
         v
     }
 
@@ -99,6 +103,7 @@ impl AutoModel {
             AutoModel::Lungmask(m) => m.key(),
             AutoModel::SegRes(m) => m.key(),
             AutoModel::Vista(m) => m.key(),
+            AutoModel::Fennec(m) => m.key(),
         }
     }
 
@@ -108,6 +113,7 @@ impl AutoModel {
             AutoModel::Lungmask(m) => m.label(),
             AutoModel::SegRes(m) => m.label(),
             AutoModel::Vista(m) => m.label(),
+            AutoModel::Fennec(m) => m.label(),
         }
     }
 
@@ -121,6 +127,7 @@ impl AutoModel {
                 "NV-Segment-CTMR (VISTA-3D, CT and MR)"
             }
             AutoModel::Vista(_) => "VISTA-3D",
+            AutoModel::Fennec(_) => "FennecSeg (compact CT models)",
         }
     }
 
@@ -130,6 +137,7 @@ impl AutoModel {
             AutoModel::Lungmask(m) => m.detail(),
             AutoModel::SegRes(m) => m.detail(),
             AutoModel::Vista(m) => m.detail(),
+            AutoModel::Fennec(m) => m.detail(),
         }
     }
 
@@ -139,6 +147,7 @@ impl AutoModel {
             AutoModel::Lungmask(_) => Family::Unet2d,
             AutoModel::SegRes(_) => Family::SegResNet,
             AutoModel::Vista(_) => Family::Vista3d,
+            AutoModel::Fennec(_) => Family::FennecSeg,
         }
     }
 
@@ -147,7 +156,7 @@ impl AutoModel {
             AutoModel::Nn(t) => t.modality,
             AutoModel::Lungmask(_) => Modality::Ct,
             AutoModel::Vista(m) if m.is_mr() => Modality::Mr,
-            AutoModel::SegRes(_) | AutoModel::Vista(_) => Modality::Ct,
+            AutoModel::SegRes(_) | AutoModel::Vista(_) | AutoModel::Fennec(_) => Modality::Ct,
         }
     }
 
@@ -155,7 +164,7 @@ impl AutoModel {
         match self {
             AutoModel::Nn(t) => t.licence,
             AutoModel::Lungmask(_) => Licence::Apache2,
-            AutoModel::SegRes(_) => Licence::Apache2,
+            AutoModel::SegRes(_) | AutoModel::Fennec(_) => Licence::Apache2,
             AutoModel::Vista(m) => match m.weights() {
                 vista3d::Weights::Ct => Licence::NvidiaOpenModel,
                 vista3d::Weights::CtMr => Licence::NvidiaNonCommercial,
@@ -180,7 +189,7 @@ impl AutoModel {
                 _ => "downloaded once from the official release",
             },
             AutoModel::Lungmask(_) => "downloaded once from the official release",
-            AutoModel::SegRes(_) | AutoModel::Vista(_) => {
+            AutoModel::SegRes(_) | AutoModel::Vista(_) | AutoModel::Fennec(_) => {
                 "downloaded once from the official Hugging Face repository"
             }
         }
@@ -193,6 +202,7 @@ impl AutoModel {
             AutoModel::Lungmask(m) => m.classes(),
             AutoModel::SegRes(m) => m.classes(),
             AutoModel::Vista(m) => m.classes(),
+            AutoModel::Fennec(m) => m.classes(),
         }
     }
 
@@ -233,6 +243,7 @@ impl AutoModel {
             AutoModel::Lungmask(m) => unet2d::download_needed(*m, root),
             AutoModel::SegRes(m) => segresnet::download_needed(*m, root),
             AutoModel::Vista(m) => vista3d::download_needed_for(m.weights(), root),
+            AutoModel::Fennec(m) => fennec::download_needed(*m, root),
         }
     }
 
@@ -260,6 +271,7 @@ impl AutoModel {
             AutoModel::Lungmask(m) => unet2d::run(volume, *m, opts.device, root, progress),
             AutoModel::SegRes(m) => segresnet::run(volume, *m, opts.device, root, progress),
             AutoModel::Vista(m) => vista3d::run(volume, *m, opts.device, root, progress),
+            AutoModel::Fennec(m) => fennec::run(volume, *m, opts.device, root, progress),
         }
     }
 }
@@ -331,6 +343,15 @@ mod tests {
             .unwrap()
             .weights_origin()
             .contains("official release"));
+        // FennecSeg's compact models: Apache-2.0, CT, one network each.
+        let fen = AutoModel::from_key("fennec_thorax7").unwrap();
+        assert_eq!(fen.family(), Family::FennecSeg);
+        assert_eq!(
+            (fen.licence(), fen.modality()),
+            (Licence::Apache2, Modality::Ct)
+        );
+        assert_eq!(fen.classes().len(), 7);
+        assert!(fen.part_names().is_empty() && fen.parts_holding(&[1]).is_none());
     }
 
     #[test]

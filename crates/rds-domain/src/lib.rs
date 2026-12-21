@@ -76,5 +76,5 @@ pub mod mcp;
 // all of this was one crate.
 pub use rds_core::{geometry, progress, volume};
 pub use rds_engines::{
-    autoseg, medsam2, nn, nninteractive, segresnet, segvol, synth, unet2d, vista3d, zoo,
+    autoseg, fennec, medsam2, nn, nninteractive, segresnet, segvol, synth, unet2d, vista3d, zoo,
 };
