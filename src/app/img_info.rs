@@ -5,9 +5,17 @@
 //! things a physicist checks before registering two studies, contouring on
 //! them or computing a DVH, and which otherwise take a DICOM tag browser to
 //! find. The rows that deserve a second look carry the reason with them.
+//!
+//! Its *Body estimates* fold asks the image what the header may not say: the
+//! age, sex, weight and height of the adult in a CT, estimated by FennecLens
+//! ([`crate::workflow::body`]), each beside the header's own value and with
+//! the estimator's "unknown" and its reason.
 
+use super::seg_engines::{device_row, licence_line, models_dir_row, progress_row, weights_licence};
 use super::*;
+use crate::autoseg::DevicePref;
 use crate::imginfo::{describe, ImageInfo, Row};
+use crate::workflow::body::{self, Estimate, HeaderBody};
 
 /// State of the module: which workspace it reads, and the last report of each.
 #[derive(Default)]
@@ -23,6 +31,21 @@ pub(super) struct InfoState {
     /// Which workspace to hold it against. None means "the next open one",
     /// which is the answer whenever there are only two.
     against: Option<usize>,
+    /// The body estimates' run, the device it asks for, and the last answer
+    /// of each workspace.
+    pub(super) body_job: Option<Job<(usize, anyhow::Result<BodyDone>)>>,
+    body_device: DevicePref,
+    pub(super) body: [Option<BodyDone>; MAX_WORKSPACES],
+}
+
+/// A finished body estimate, with what it was made of: the series and the
+/// volume, so a workspace that shows something else since does not show it
+/// as its own.
+pub(super) struct BodyDone {
+    uid: String,
+    vol: usize,
+    est: Estimate,
+    header: HeaderBody,
 }
 
 /// The rows worth putting side by side when two workspaces are compared: the
@@ -174,6 +197,10 @@ impl ViewerApp {
                 .default_open(name == "Sampling")
                 .show(ui, |ui| info_table(ui, name, rows));
         }
+        egui::CollapsingHeader::new("Body estimates (FennecLens)")
+            .id_salt("img_info_body")
+            .default_open(false)
+            .show(ui, |ui| self.body_estimates_ui(ui, slot));
 
         if both && self.info.compare {
             let other = self
@@ -247,6 +274,159 @@ impl ViewerApp {
             });
         }
     }
+}
+
+impl ViewerApp {
+    /// Start the body estimates of `slot`'s displayed CT.
+    fn start_body_estimate(&mut self, slot: usize) {
+        if self.info.body_job.is_some() {
+            return;
+        }
+        let Some(uid) = self.slots[slot].displayed_uid().map(str::to_string) else {
+            return;
+        };
+        let Some(study) = self.slots[slot].study.as_ref() else {
+            return;
+        };
+        let Some(series) = study.series.get(study.active_series) else {
+            return;
+        };
+        let volume = study.volume.clone();
+        let vol = Arc::as_ptr(&volume) as usize;
+        let modality = series.modality.clone();
+        let first = series.files.first().cloned();
+        let root = self.models_root();
+        let device = self.info.body_device;
+        let progress = Arc::new(Progress::default());
+        progress.set("Preparing");
+        self.info.body_job = Some(Job::spawn(progress, move |p| {
+            let r = body::estimate(&volume, &modality, device, &root, p).map(|est| BodyDone {
+                uid,
+                vol,
+                est,
+                header: first.as_deref().map(body::header_of).unwrap_or_default(),
+            });
+            (slot, r)
+        }));
+    }
+
+    /// The *Body estimates* fold of the section, for workspace `slot`.
+    fn body_estimates_ui(&mut self, ui: &mut egui::Ui, slot: usize) {
+        ui.label(
+            egui::RichText::new(
+                "Age, sex, weight and height of the adult in this CT, estimated from the image \
+                 itself (FennecLens 0.3.0). For research and groups of patients: not for one \
+                 patient's care.",
+            )
+            .small(),
+        );
+        let uid = self.slots[slot].displayed_uid().map(str::to_string);
+        let vol = self.slots[slot]
+            .study
+            .as_ref()
+            .map(|s| Arc::as_ptr(&s.volume) as usize);
+        let mut copy: Option<String> = None;
+        match &self.info.body[slot] {
+            Some(d) if Some(&d.uid) == uid.as_ref() && Some(d.vol) == vol => {
+                body_table(ui, &d.est, &d.header);
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!(
+                        "Body region: {}; {:.0} s on {}",
+                        d.est.region, d.est.elapsed_secs, d.est.device
+                    ));
+                    if small_tip_button(ui, "Copy", "Copy the estimates") {
+                        copy = Some(body::text(&d.est, Some(&d.header)));
+                    }
+                });
+            }
+            Some(_) => {
+                ui.weak("The last estimate was of another series: run it again for this one");
+            }
+            None => {}
+        }
+        if let Some(t) = copy {
+            ui.ctx().copy_text(t);
+        }
+        let modality = self.slot_modality(slot);
+        if body::check_modality(&modality).is_err() {
+            ui.weak("Body estimates need a CT");
+            return;
+        }
+        let root = self.models_root();
+        let bytes = crate::fennec::lens::download_needed(&root);
+        ui.weak(if bytes > 0 {
+            format!(
+                "Six segmentation models and the estimator, {} to download once. About two \
+                 minutes for a chest CT, more for a whole body.",
+                models::human_bytes(bytes)
+            )
+        } else {
+            "Weights cached ✔ (about two minutes for a chest CT, more for a whole body)".to_string()
+        });
+        let mut browse = false;
+        ui.collapsing("Options", |ui| {
+            device_row(ui, &mut self.info.body_device);
+            browse |= models_dir_row(ui, &mut self.models_dir, models::Engine::FennecSeg);
+        });
+        let (note, warn) = weights_licence(models::Engine::FennecSeg);
+        licence_line(ui, note, warn);
+        let mut run = false;
+        let mut cancel = false;
+        match &self.info.body_job {
+            Some(job) => cancel = progress_row(ui, &job.progress),
+            None => {
+                run = tip_button(
+                    ui,
+                    "▶ Estimate",
+                    "Estimate age, sex, weight and height from this CT",
+                );
+            }
+        }
+        if browse {
+            self.ask_folder("Model folder", |app, dir| {
+                app.models_dir = dir.display().to_string();
+            });
+        }
+        jobs::cancel_if(cancel, &self.info.body_job);
+        if run {
+            self.start_body_estimate(slot);
+        }
+    }
+}
+
+/// The four estimates, each beside the header's value; an answer the
+/// estimator would rather not give in the warning colour, with its reason.
+fn body_table(ui: &mut egui::Ui, est: &Estimate, header: &HeaderBody) {
+    let warn = theme::warn_color(ui.visuals());
+    egui::Grid::new("img_info_body_grid")
+        .num_columns(3)
+        .striped(true)
+        .spacing([10.0, 2.0])
+        .show(ui, |ui| {
+            run_report::head(ui, "");
+            run_report::head(ui, "Estimate");
+            run_report::head(ui, "Header");
+            ui.end_row();
+            for r in body::rows(est, Some(header)) {
+                ui.label(r.what);
+                if r.answered {
+                    ui.monospace(&r.estimate);
+                } else {
+                    ui.label(
+                        egui::RichText::new(format!("{} ⚠", r.estimate))
+                            .monospace()
+                            .color(warn),
+                    )
+                    .on_hover_text(format!("Unknown: {}", r.why));
+                }
+                if r.header.is_empty() {
+                    ui.weak("-");
+                } else {
+                    ui.monospace(&r.header);
+                }
+                ui.end_row();
+            }
+        });
 }
 
 /// One section of the report as a two-column table of property and value,

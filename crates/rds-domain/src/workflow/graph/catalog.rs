@@ -240,13 +240,14 @@ pub enum Kind {
     Drr,
     SynthesizeCt,
     EvaluateSct,
+    BodyEstimate,
     Posture,
     PredictPosture,
     PostureSample,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 34] = [
+    pub const ALL: [Kind; 35] = [
         Kind::LoadFolder,
         Kind::LoadFolders,
         Kind::LoadFromArchive,
@@ -278,6 +279,7 @@ impl Kind {
         Kind::Drr,
         Kind::SynthesizeCt,
         Kind::EvaluateSct,
+        Kind::BodyEstimate,
         Kind::Posture,
         Kind::PredictPosture,
         Kind::PostureSample,
@@ -596,6 +598,18 @@ impl Kind {
                 ends_a_branch: false,
                 writes: true,
             },
+            Kind::BodyEstimate => &KindInfo {
+                name: "Body estimates",
+                glyph: "👤",
+                category: Category::Measure,
+                blurb: "The age, sex, weight and height of the adult in a CT, estimated from \
+                        the image itself (FennecLens: six FennecSeg models, about 400 \
+                        measurements and a network reading two projections), each with the \
+                        estimator's 'unknown' when the scan does not show enough. For \
+                        research and groups of patients, not for one patient's care.",
+                ends_a_branch: false,
+                writes: false,
+            },
             Kind::Posture => &KindInfo {
                 name: "Posture model",
                 glyph: "🎞",
@@ -810,6 +824,14 @@ impl Kind {
                         "the second posture (the template's to), of the same patient",
                     ),
                 ];
+                P
+            }
+            Kind::BodyEstimate => {
+                const P: &[PortSpec] = &[PortSpec::one(
+                    "CT",
+                    &[T::Image],
+                    "a CT of an adult, in Hounsfield units",
+                )];
                 P
             }
             Kind::EvaluateSct => {
@@ -1081,6 +1103,14 @@ impl Kind {
                 )];
                 P
             }
+            Kind::BodyEstimate => {
+                const P: &[OutSpec] = &[out(
+                    "Report",
+                    T::Report,
+                    "age, sex, weight and height, each answered or unknown",
+                )];
+                P
+            }
             Kind::Posture => {
                 const P: &[OutSpec] = &[out(
                     "Report",
@@ -1240,6 +1270,7 @@ impl Kind {
             Kind::Drr => Op::Drr(Default::default()),
             Kind::SynthesizeCt => Op::SynthesizeCt(Default::default()),
             Kind::EvaluateSct => Op::EvaluateSct(Default::default()),
+            Kind::BodyEstimate => Op::BodyEstimate(Default::default()),
             Kind::Posture => Op::Posture(Default::default()),
             Kind::PredictPosture => Op::PredictPosture(Default::default()),
             Kind::PostureSample => Op::PostureSample(Default::default()),
@@ -1293,6 +1324,7 @@ pub enum Op {
     Drr(Drr),
     SynthesizeCt(SynthesizeCt),
     EvaluateSct(EvaluateSct),
+    BodyEstimate(BodyEstimate),
     Posture(Posture),
     PredictPosture(PredictPosture),
     PostureSample(PostureSample),
@@ -1332,6 +1364,7 @@ impl Op {
             Op::Drr(_) => Kind::Drr,
             Op::SynthesizeCt(_) => Kind::SynthesizeCt,
             Op::EvaluateSct(_) => Kind::EvaluateSct,
+            Op::BodyEstimate(_) => Kind::BodyEstimate,
             Op::Posture(_) => Kind::Posture,
             Op::PredictPosture(_) => Kind::PredictPosture,
             Op::PostureSample(_) => Kind::PostureSample,
@@ -1708,6 +1741,10 @@ impl Op {
                 }
                 v
             }
+            Op::BodyEstimate(p) => vec![
+                "age, sex, weight, height (FennecLens)".to_string(),
+                format!("on {}", p.device.label()),
+            ],
             Op::Register2d3d(p) => {
                 let mut v = vec![format!(
                     "{} · {}",
@@ -3333,6 +3370,13 @@ impl Default for PostureSample {
             folder: "posture-samples/{input}".into(),
         }
     }
+}
+
+/// FennecLens's body estimates of one CT.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BodyEstimate {
+    pub device: Device,
 }
 
 /// A synthetic CT against a CT of the same patient.

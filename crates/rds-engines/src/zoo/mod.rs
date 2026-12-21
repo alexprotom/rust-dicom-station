@@ -5,7 +5,8 @@
 //! The engines keep their own folders and their own networks - the nnU-Net
 //! family in [`crate::autoseg`], the 2-D U-Net of lungmask in
 //! [`crate::unet2d`], MONAI's SegResNet in [`crate::segresnet`], VISTA-3D in
-//! [`crate::vista3d`] - and this module is the one list in front of them.
+//! [`crate::vista3d`], FennecSeg's compact models in [`crate::fennec`] -
+//! and this module is the one list in front of them.
 //! What the viewer, the command line, the workflows and the MCP server
 //! need to know about a model (its key, what it segments, on which
 //! modality, under which licence, what it costs to download, how to run
@@ -142,6 +143,9 @@ pub enum Family {
     MedSam2,
     /// TotalSynth's UNet++, synthetic CT ([`crate::synth`]).
     UnetPlusPlus,
+    /// FennecSeg's residual-encoder U-Nets, run by their own pipeline
+    /// ([`crate::fennec`]).
+    FennecSeg,
 }
 
 impl Family {
@@ -154,6 +158,7 @@ impl Family {
             Family::SegVol => "SegVol",
             Family::MedSam2 => "MedSAM2",
             Family::UnetPlusPlus => "UNet++",
+            Family::FennecSeg => "FennecSeg",
         }
     }
 }

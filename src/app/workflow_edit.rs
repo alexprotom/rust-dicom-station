@@ -2938,6 +2938,13 @@ fn params_ui(ui: &mut egui::Ui, id: u32, op: &mut Op, actions: &mut Vec<EdAction
                 |ui| text(ui, &mut p.folder, "nothing written", 150.0),
             );
         }
+        Op::BodyEstimate(p) => {
+            f.row("Compute", |ui| {
+                choice(ui, ("dev", id), &mut p.device, &cat::Device::ALL, |v| {
+                    v.label()
+                });
+            });
+        }
         Op::EvaluateSct(p) => {
             f.row("", |ui| {
                 ui.checkbox(&mut p.wet, "Water-equivalent thickness (protons)");

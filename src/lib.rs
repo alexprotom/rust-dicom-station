@@ -20,7 +20,7 @@ pub use rds_domain::{
     simulate, sop, structops, surface_export, templates, testdata, workflow,
 };
 pub use rds_domain::{
-    autoseg, medsam2, nn, nninteractive, segresnet, segvol, synth, unet2d, vista3d, zoo,
+    autoseg, fennec, medsam2, nn, nninteractive, segresnet, segvol, synth, unet2d, vista3d, zoo,
 };
 pub use rds_domain::{geometry, progress, volume};
 

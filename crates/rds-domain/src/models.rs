@@ -21,6 +21,9 @@
 //!   synth/              TotalSynth synthetic CT: mr/, cbct/, mr_cbct/, finetune/
 //!                       (five checkpoints each, with their caches), custom/
 //!                       for the converted checkpoints of folders the user added
+//!   fennecseg/          FennecSeg's nine models and the FennecLens package,
+//!                       one fennecseg-<name>-v<version>/ folder each (the
+//!                       reference library's own local layout)
 //! ```
 //!
 //! The root can be moved (the interface has one "Model folder" field, kept
@@ -37,7 +40,7 @@ use anyhow::{Context, Result};
 use crate::progress::ProgressSink;
 use crate::settings::{app_dir, default_models_dir};
 use crate::zoo::{Licence, Modality};
-use crate::{autoseg, medsam2, nninteractive, segresnet, segvol, synth, unet2d, vista3d};
+use crate::{autoseg, fennec, medsam2, nninteractive, segresnet, segvol, synth, unet2d, vista3d};
 
 /// Name of the root folder.
 pub const DIR_NAME: &str = "models";
@@ -69,10 +72,12 @@ pub enum Engine {
     NnInteractive,
     /// Synthetic CT from MR or CBCT (TotalSynth).
     Synth,
+    /// FennecSeg's compact models and the FennecLens body estimates.
+    FennecSeg,
 }
 
 impl Engine {
-    pub const ALL: [Engine; 12] = [
+    pub const ALL: [Engine; 13] = [
         Engine::TotalSegmentator,
         Engine::MrSegmentator,
         Engine::NnUnetV1,
@@ -85,6 +90,7 @@ impl Engine {
         Engine::MedSam2,
         Engine::NnInteractive,
         Engine::Synth,
+        Engine::FennecSeg,
     ];
 
     /// Sub-folder of the root.
@@ -102,6 +108,7 @@ impl Engine {
             Engine::MedSam2 => "medsam2",
             Engine::NnInteractive => nninteractive::DIR,
             Engine::Synth => synth::DIR,
+            Engine::FennecSeg => fennec::DIR,
         }
     }
 
@@ -130,6 +137,7 @@ impl Engine {
             Engine::MedSam2 => "MedSAM2",
             Engine::NnInteractive => "nnInteractive",
             Engine::Synth => "Synthetic CT (TotalSynth)",
+            Engine::FennecSeg => "FennecSeg and FennecLens",
         }
     }
 
@@ -242,6 +250,11 @@ pub enum AssetKind {
     NnInteractive,
     /// The checkpoints of one TotalSynth app.
     Synth(synth::App),
+    /// One FennecSeg model.
+    Fennec(fennec::FennecModel),
+    /// The FennecLens package (its fusion models and image network; the six
+    /// segmentation models it reads are rows of their own).
+    Lens,
 }
 
 /// One downloadable model as the model manager sees it.
@@ -483,6 +496,42 @@ pub fn inventory() -> Vec<ModelAsset> {
         out.push(synth_asset(app));
     }
 
+    for m in fennec::FennecModel::ALL {
+        out.push(ModelAsset {
+            kind: AssetKind::Fennec(m),
+            engine: Engine::FennecSeg,
+            key: format!("{}/{}", Engine::FennecSeg.subdir(), m.family()),
+            label: m.label().to_string(),
+            detail: m.detail(),
+            group: "Segmentation",
+            licence: Licence::Apache2,
+            modality: Some(crate::zoo::Modality::Ct),
+            download_bytes: m.bytes(),
+            subdir: m.folder(),
+            ready: m.files().iter().map(|f| f.name.to_string()).collect(),
+            spare: Vec::new(),
+        });
+    }
+    out.push(ModelAsset {
+        kind: AssetKind::Lens,
+        engine: Engine::FennecSeg,
+        key: format!("{}/lens", Engine::FennecSeg.subdir()),
+        label: format!("FennecLens {} - body estimates", fennec::lens::VERSION),
+        detail: "Age, sex, weight and height of the adult in a CT: measurement models and \
+                 a ConvNeXt-Tiny on two projections. Also needs six of the FennecSeg \
+                 models (abdomen, thorax, spine, skeleton, muscles, limbs).",
+        group: "Body estimates",
+        licence: Licence::Apache2,
+        modality: Some(crate::zoo::Modality::Ct),
+        download_bytes: fennec::lens::package_bytes(),
+        subdir: fennec::lens::FOLDER,
+        ready: fennec::lens::FILES
+            .iter()
+            .map(|f| f.name.to_string())
+            .collect(),
+        spare: Vec::new(),
+    });
+
     for asset in &mut out {
         add_partial_downloads(asset);
     }
@@ -638,6 +687,15 @@ pub fn ensure(asset: &ModelAsset, root: &Path, sink: &dyn ProgressSink) -> Resul
         }
         AssetKind::Synth(app) => {
             synth::ensure(app, root, sink)?;
+        }
+        AssetKind::Fennec(m) => {
+            fennec::ensure(m, root, sink)?;
+        }
+        AssetKind::Lens => {
+            let d = fennec::lens::dir(root);
+            for f in &fennec::lens::FILES {
+                f.ensure(&d, sink)?;
+            }
         }
     }
     Ok(())

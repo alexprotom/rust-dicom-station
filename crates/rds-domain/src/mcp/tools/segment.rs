@@ -298,6 +298,48 @@ pub fn segment_body(core: &mut Core, a: BodyArgs, p: &Progress) -> Result<Value>
     }))
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EstimateBodyArgs {
+    pub dataset: String,
+    /// 1-based series number; the dataset's current series by default.
+    #[serde(default)]
+    pub series: Option<u32>,
+}
+
+/// `estimate_body`: FennecLens's age, sex, weight and height of the adult
+/// in one CT series ([`crate::workflow::body`]). Nothing is filed; the
+/// header's own values are never returned.
+pub fn estimate_body(core: &mut Core, a: EstimateBodyArgs, p: &Progress) -> Result<Value> {
+    let ds = core.session.dataset(&a.dataset)?;
+    let series = core.session.series_index(ds, a.series)?;
+    let modality = ds.study.series[series].modality.clone();
+    crate::workflow::body::check_modality(&modality)?;
+    super::session::require_hounsfield(
+        ds,
+        series,
+        "the estimator measures densities and attenuation in Hounsfield units",
+    )?;
+    let dir = models_root(core);
+    refuse_download(
+        core,
+        crate::fennec::lens::download_needed(&dir),
+        "FennecLens",
+    )?;
+    let volume = core.session.volume(&a.dataset, series, p)?;
+    let e = crate::workflow::body::estimate(
+        &volume,
+        &modality,
+        core.session.config.device_pref(),
+        &dir,
+        p,
+    )?;
+    let mut v = crate::workflow::body::mcp_json(&e);
+    v["dataset"] = json!(a.dataset);
+    v["series"] = json!(series + 1);
+    Ok(v)
+}
+
 /// A margin as the client writes it: one number for all directions, or
 /// six by patient direction (mm; negative shrinks).
 #[derive(Deserialize, JsonSchema, Default, Clone)]

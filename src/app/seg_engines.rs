@@ -1062,6 +1062,7 @@ pub(super) fn tool_of(engine: Engine) -> &'static ToolInfo {
         Engine::MedSam2 => &SLICE_PROP,
         Engine::NnInteractive => &INTERACTIVE_SEG,
         Engine::Synth => &super::synth_win::SYNTHESIS,
+        Engine::FennecSeg => &AUTOSEG,
     }
 }
 
@@ -1137,6 +1138,12 @@ pub(super) fn weights_licence(engine: Engine) -> (&'static str, bool) {
              Hugging Face at your request, never redistributed. Folders of your own \
              checkpoints carry whatever licence their data allows.",
             true,
+        ),
+        Engine::FennecSeg => (
+            "Weights: FennecSeg and FennecLens (PYCAD, Apache-2.0; trained on the \
+             TotalSegmentator dataset, ENHANCE.PET and TCIA collections, CC BY), downloaded \
+             once from the official Hugging Face repository.",
+            false,
         ),
     }
 }

@@ -2,7 +2,7 @@
 
 [![rust-dicom-station](https://snapcraft.io/rust-dicom-station/badge.svg)](https://snapcraft.io/rust-dicom-station) [![CI](https://github.com/alexprotom/rust-dicom-station/actions/workflows/ci.yml/badge.svg)](https://github.com/alexprotom/rust-dicom-station/actions/workflows/ci.yml) 
 
-RDS (Rust DICOM Station) is open-source software for medical imaging and radiotherapy research, analysis, and QA, **written entirely in Rust**. It loads complete radiotherapy studies (CT, MR and PET series, RTSTRUCT, RTDOSE, photon and ion RTPLAN, DICOM SEG, planar images, spatial and deformable registrations, and treatment records) into an integrated environment for visualization, comparison and quantitative analysis. Beyond the classic linked MPR layout and multi-workspace comparison (up to four studies side by side), RDS provides image registration, structure propagation, contouring, DRR generation, dose-volume histograms, 4D motion analysis, interactive and AI-assisted segmentation, 3D visualization, DICOM editing and export, a PACS of its own that an optional server shares with other stations, and workflows that run a whole pipeline again on other data, from the viewer or from an AI assistant over MCP. The same program runs on Windows, Linux, macOS, Android tablets, iPad and iPhone. The entire processing stack is native Rust: functionality normally provided through C/C++ or Python frameworks, including elastix- and plastimatch-style registration, ITK-style ray casting, TotalSegmentator, MRSegmentator, lungmask, MONAI SegResNet, CT-FM, VISTA-3D, nnInteractive, SegVol, MedSAM2, and TotalSynth's synthetic CT, is re-implemented directly in Rust without bindings to those frameworks.
+RDS (Rust DICOM Station) is open-source software for medical imaging and radiotherapy research, analysis, and QA, **written entirely in Rust**. It loads complete radiotherapy studies (CT, MR and PET series, RTSTRUCT, RTDOSE, photon and ion RTPLAN, DICOM SEG, planar images, spatial and deformable registrations, and treatment records) into an integrated environment for visualization, comparison and quantitative analysis. Beyond the classic linked MPR layout and multi-workspace comparison (up to four studies side by side), RDS provides image registration, structure propagation, contouring, DRR generation, dose-volume histograms, 4D motion analysis, interactive and AI-assisted segmentation, 3D visualization, DICOM editing and export, a PACS of its own that an optional server shares with other stations, and workflows that run a whole pipeline again on other data, from the viewer or from an AI assistant over MCP. The same program runs on Windows, Linux, macOS, Android tablets, iPad and iPhone. The entire processing stack is native Rust: functionality normally provided through C/C++ or Python frameworks, including elastix- and plastimatch-style registration, ITK-style ray casting, TotalSegmentator, MRSegmentator, lungmask, MONAI SegResNet, CT-FM, VISTA-3D, nnInteractive, SegVol, MedSAM2, TotalSynth's synthetic CT, and FennecSeg with the FennecLens body estimates, is re-implemented directly in Rust without bindings to those frameworks.
 
 ![overview](docs/screenshot_overview.png)
 
@@ -131,6 +131,11 @@ See [Building from source](#building-from-source) below.
   gantry tilt, frame of reference, kV / mAs / CTDIvol / kernel, rescale and
   units - with whatever wants a second look named and explained, and a side
   by side of what two workspaces disagree about before you register them.
+  Its *Body estimates* fold asks the CT itself what the header may not say:
+  the adult's age, sex, weight and height, FennecLens rebuilt natively (six
+  FennecSeg models, about 400 measurements, a ConvNeXt-Tiny on two
+  projections), each beside the header's value and flagged "unknown" when
+  the scan does not show enough.
 * **Image playback** - ▶ on every viewport: through the slices of a view, and
   through the phases of a 4D group. Playing a group carries the structure
   set, the segmentation series and the dose of each phase with it and walks
@@ -233,7 +238,7 @@ See [Building from source](#building-from-source) below.
 * **Body contour** - the EXTERNAL structure without the couch, the chair or
   the mask, on CT and MR, classically or guided by TotalSegmentator's body
   network.
-* **Auto-segmentation** - 81 automatic models behind one model list, all
+* **Auto-segmentation** - 90 automatic models behind one model list, all
   rebuilt natively: TotalSegmentator v2 and v3 (117 structures on CT), its
   MR model, 26 task models (lung vessels and nodules, liver segments,
   head and neck, vertebrae, teeth...) and its 17 licensed ones (heart
@@ -345,11 +350,12 @@ https://alexprotom.github.io/rust-dicom-station/
 | [docs/generators.md](docs/generators.md) | Structures without drawing: grey level (HU or SUV), shapes, isodose, field of view |
 | [docs/structure-algebra.md](docs/structure-algebra.md) | Boolean operations, margins, cropping, cleanup |
 | [docs/body-contour.md](docs/body-contour.md) | The body / EXTERNAL contour on CT and MR, verification |
-| [docs/auto-segmentation.md](docs/auto-segmentation.md) | Automatic segmentation: the 81 models and your own nnU-Net folders, their pipelines, the CPU and GPU engines, validation, TG-263 names, licensing |
+| [docs/auto-segmentation.md](docs/auto-segmentation.md) | Automatic segmentation: the 90 models and your own nnU-Net folders, their pipelines, the CPU and GPU engines, validation, TG-263 names, licensing |
 | [docs/segvol.md](docs/segvol.md) | Prompt-driven segmentation: the SegVol re-implementation |
 | [docs/medsam2.md](docs/medsam2.md) | Propagating a prompt through a stack: the MedSAM2 and Efficient MedSAM2 re-implementation |
 | [docs/interactive-segmentation.md](docs/interactive-segmentation.md) | Interactive segmentation: nnInteractive and VISTA-3D's point mode, validation, licensing |
 | [docs/synthetic-ct.md](docs/synthetic-ct.md) | Synthetic CT from MR or CBCT: TotalSynth, the module, the recipe, the evaluation against a CT, validation, licensing |
+| [docs/body-estimates.md](docs/body-estimates.md) | Age, sex, weight and height from a CT: FennecLens, its measurements, fusion and image model, the "unknown" flags, validation against the reference, licensing |
 | [docs/pacs.md](docs/pacs.md) | This station's PACS: the window, where and how the studies are stored, filing, loading, sending changes back |
 | [docs/pacs-server.md](docs/pacs-server.md) | The PACS server: setting it up on a network and over the internet, pairing stations, mirror and sync, tasks run on the server, security |
 | [docs/export-and-tools.md](docs/export-and-tools.md) | DICOM export, structures as surfaces (STL, OBJ, OpenUSD), the model manager, anonymizer, test-data generator and download |
@@ -394,7 +400,9 @@ redistributed; see [docs/segvol.md](docs/segvol.md),
 [docs/interactive-segmentation.md](docs/interactive-segmentation.md).
 Synthetic CT re-implements TotalSynth (Boussot et al., 2026; weights CC
 BY-NC 4.0), downloaded the same way; see
-[docs/synthetic-ct.md](docs/synthetic-ct.md).
+[docs/synthetic-ct.md](docs/synthetic-ct.md). Body estimates re-implement
+FennecLens and its FennecSeg models (Mokhtari & Mokhtari, 2026; code and
+weights Apache-2.0); see [docs/body-estimates.md](docs/body-estimates.md).
 
 This software is a station for research and QA convenience. **Not a medical
 device, neither CE-marked nor FDA-cleared, and not for clinical

@@ -55,12 +55,27 @@ use super::timing::{self, Stage};
 
 /// Where a scan index falls on one model axis: between model indices `lo`
 /// and `hi` (`lo + 1`, or `lo` itself at the last index), `f` of the way
-/// from `lo` to `hi`.
+/// from `lo` to `hi`; or nowhere ([`Lin::OUTSIDE`]: a scan voxel the
+/// model's grid does not cover keeps label 0).
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Lin {
-    lo: u32,
-    hi: u32,
-    f: f32,
+pub struct Lin {
+    pub lo: u32,
+    pub hi: u32,
+    pub f: f32,
+}
+
+impl Lin {
+    /// A scan index outside the part of the model grid that was run (a
+    /// crop's outside, `crate::fennec::pipeline`).
+    pub const OUTSIDE: Lin = Lin {
+        lo: u32::MAX,
+        hi: u32::MAX,
+        f: 0.0,
+    };
+
+    fn inside(&self) -> bool {
+        self.lo != u32::MAX
+    }
 }
 
 /// The model coordinates of the scan indices along model axis `a`'s scan
@@ -146,17 +161,36 @@ impl ScanExport {
         plan: &WindowPlan,
     ) -> ScanExport {
         let lin: [Vec<Lin>; 3] = std::array::from_fn(|a| axis_lin(map, a));
+        Self::from_lins(lin, map.perm, map.model_dims, vol_dims, classes, plan)
+    }
+
+    /// An export whose map from the scan onto the model grid the caller
+    /// worked out: `lin[a][t]` is where scan index `t` of volume axis
+    /// `perm[a]` falls on model axis `a` (of `model_dims`, the grid the
+    /// windows of `plan` cover), [`Lin::OUTSIDE`] for a scan voxel that
+    /// keeps label 0. FennecSeg's half-pixel map and body crop
+    /// (`crate::fennec::pipeline`) come in this way.
+    pub fn from_lins(
+        lin: [Vec<Lin>; 3],
+        perm: [usize; 3],
+        model_dims: [usize; 3],
+        vol_dims: [usize; 3],
+        classes: usize,
+        plan: &WindowPlan,
+    ) -> ScanExport {
         let vol_stride = [1, vol_dims[0], vol_dims[0] * vol_dims[1]];
-        let sums = weight_sums(plan, map.model_dims);
+        let sums = weight_sums(plan, model_dims);
         let inv_w = sums.map(|s| s.iter().map(|&w| 1.0 / w).collect());
-        let mut by_row = vec![Vec::new(); map.model_dims[0]];
+        let mut by_row = vec![Vec::new(); model_dims[0]];
         for (t, l) in lin[0].iter().enumerate() {
-            by_row[l.lo as usize].push(t as u32);
+            if l.inside() {
+                by_row[l.lo as usize].push(t as u32);
+            }
         }
         ScanExport {
             classes,
-            model_dims: map.model_dims,
-            stride: std::array::from_fn(|a| vol_stride[map.perm[a]]),
+            model_dims,
+            stride: std::array::from_fn(|a| vol_stride[perm[a]]),
             lin,
             inv_w,
             by_row,
@@ -250,6 +284,9 @@ impl ScanExport {
                 let wy = [1.0 - l1.f, l1.f];
                 let base = t0 as usize * st0 + t1 as usize * st1;
                 for (t2, l2) in lin2.iter().enumerate() {
+                    if !l2.inside() {
+                        continue;
+                    }
                     let xs = [l2.lo as usize, l2.hi as usize];
                     let wx = [1.0 - l2.f, l2.f];
                     // The eight corners with a weight, in a fixed order.
@@ -323,7 +360,7 @@ impl RowOut for ScanExport {
         self.cols = self.lin[1]
             .iter()
             .enumerate()
-            .filter(|(_, l)| (lo..hi).contains(&(l.lo as usize)))
+            .filter(|(_, l)| l.inside() && (lo..hi).contains(&(l.lo as usize)))
             .map(|(t, _)| t as u32)
             .collect();
         Ok(())

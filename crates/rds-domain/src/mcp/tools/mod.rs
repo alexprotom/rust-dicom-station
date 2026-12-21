@@ -111,13 +111,21 @@ registry! {
     "segment_organs" => (segment::OrgansArgs, segment::segment_organs, true,
         "Run an automatic segmentation model on one image series and file what it finds as \
          segments. model: a key from list_models (TotalSegmentator CT, MR and task models, \
-         MRSegmentator, lungmask, MONAI whole body, CT-FM, VISTA-3D); without it, variant picks a TotalSegmentator CT model: \
+         MRSegmentator, lungmask, MONAI whole body, CT-FM, VISTA-3D, FennecSeg); without it, variant picks a TotalSegmentator CT model: \
          fast (3 mm), high (1.5 mm), preview (6 mm). parts chooses the sub-models of a model \
          that has them. tg263 names the structures by AAPM TG-263. Weights must already be \
          present unless downloads are allowed in the configuration."),
     "segment_body" => (segment::BodyArgs, segment::segment_body, true,
         "Contour the patient outline (EXTERNAL) of one image series. method: classical or \
          model_assisted."),
+    "estimate_body" => (segment::EstimateBodyArgs, segment::estimate_body, true,
+        "Estimate the age, sex, weight and height of the adult in one CT series from the image \
+         itself (FennecLens 0.3.0, arXiv:2612.31303, Apache-2.0: six FennecSeg segmentation \
+         models, about 400 measurements and a ConvNeXt-Tiny on two projections). Each estimate \
+         carries answered=false and the reason when the scan does not cover the body regions it \
+         needs or the confidence is low (the estimator's 'unknown'). Adults only; research use, \
+         not for one patient's care. The header's own values are not returned. About 500 MB of \
+         weights must already be present unless downloads are allowed in the configuration."),
     "combine_structures" => (segment::CombineArgs, segment::combine_structures, true,
         "Boolean algebra on structures of one dataset: union, intersect or subtract (first minus \
          the rest), each operand optionally expanded or shrunk by a margin in mm (uniform or per \

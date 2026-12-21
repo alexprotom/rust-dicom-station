@@ -1,7 +1,7 @@
 # Automatic segmentation
 
 One section of the viewer, one command-line tool and one MCP tool run
-**81 automatic segmentation models** from eight published sources, plus any
+**90 automatic segmentation models** from nine published sources, plus any
 nnU-Net v2 model of your own, all re-implemented in Rust: no Python, ONNX
 Runtime or vendor toolkit at build or run time, the same results on the CPU
 or on any GPU through wgpu.
@@ -17,7 +17,12 @@ or on any GPU through wgpu.
 | [CT-FM](https://huggingface.co/project-lighter/whole_body_segmentation) (Pai et al., 2025) | 117 structures (the TotalSegmentator v2 table), a foundation model fine-tuned | `SegResNetDS` | Apache-2.0 |
 | [VISTA-3D](https://huggingface.co/nvidia/NV-Segment-CT) (He et al., CVPR 2025), automatic mode | 117 classes (`everything`), or its seven lesion classes | `SegResNetDS2` + class head | NVIDIA Open Model License |
 | [NV-Segment-CTMR](https://huggingface.co/nvidia/NV-Segment-CTMR) | VISTA-3D trained on CT and MR: 117 CT classes, 50 MR body classes, a 132-structure brain parcellation (skull-stripped T1) | the same network | NVIDIA non-commercial licence |
+| [FennecSeg](https://github.com/pycadd/FennecSeg) (Mokhtari & Mokhtari, arXiv:2611.38223) | nine compact models, one small network per group of structures: abdomen (14), thorax (7), spine (26), ribs (26), skeleton (11), muscles (10), vessels (14), organs (9), limbs (28) | nnU-Net's `ResidualEncoderUNet` (24 to 320 features), run by FennecSeg's own pipeline | Apache-2.0 |
 | Your own | any nnU-Net v2 model folder added in the model manager | nnU-Net v2 | whatever its authors set |
+
+Six of the FennecSeg models also feed FennecLens, the estimate of a
+patient's age, sex, weight and height from the CT
+([body-estimates.md](body-estimates.md)).
 
 The same registry also feeds the body contour tool ([body-contour.md](body-contour.md));
 VISTA-3D's *point* mode and nnInteractive are the interactive tools of
@@ -67,6 +72,9 @@ for the model folder given.
 | `renal_arteries`, `tissue_types`, `tissue_4_types`, `appendicular_bones`, `thigh_shoulder_muscles`, `face` | CT | 1-18 | ≈235 MB each | licensed |
 | `brain_structures` | CT | 16 | ≈235 MB | licensed, cropped to the brain |
 | `tissue_types_mr`, `appendicular_bones_mr`, `thigh_shoulder_muscles_mr`, `face_mr` | MR | 1-18 | ≈235 MB each | licensed |
+| `fennec_abdomen14` | CT | 14 | 72 MB | FennecSeg 0.3.0: spleen, kidneys, gallbladder, liver, stomach, pancreas, adrenals, oesophagus, duodenum, aorta, IVC, portal and splenic veins; pieces under 337.5 mm³ removed |
+| `fennec_thorax7`, `fennec_spine26`, `fennec_ribs26`, `fennec_skeleton11` | CT | 7, 26, 26, 11 | 72 MB each | FennecSeg 0.1.0: lung lobes, trachea and heart; C1 to L6 and the sacrum; ribs, sternum and costal cartilages; skull, humeri, scapulae, clavicles, femurs, hip bones |
+| `fennec_muscles10`, `fennec_vessels14`, `fennec_organs9`, `fennec_limbs28` | CT | 10, 14, 9, 28 | 72 MB each | FennecSeg 0.1.0: glutei, deep back muscles, iliopsoas; the thoracic and iliac vessels; brain, spinal cord, thyroid, bowel, bladder, prostate, kidney cysts; arm, hand, leg and foot bones |
 | `custom_<name>` | CT or MR | from `dataset.json` | converted, not downloaded | an nnU-Net v2 folder you added |
 
 The **licensed TotalSegmentator models** download from TotalSegmentator's
@@ -413,6 +421,47 @@ windows, and the label set by modality - `CT_BODY` (the 117 classes),
 Its class ids reach 345, so its output labels are numbered in the order the
 classes are asked for, and the class table says which is which.
 
+### FennecSeg
+
+`crates/rds-engines/src/fennec/`, after `fennecseg/inference.py` of the
+`fennecseg` library 0.4.0. The network is nnU-Net's residual-encoder U-Net,
+assembled by `autoseg::net` from the package's `weights.safetensors` (whose
+tensor names `fennec::manifest` maps back onto nnU-Net's) and run on the CPU
+or the GPU like any nnU-Net model; everything around it is FennecSeg's own:
+
+* the scan in nibabel's closest canonical orientation, `[R][A][S]` (not
+  TotalSegmentator's `[S][A][R]`), its spacing read as the NIfTI header
+  stores it (`float32`);
+* used as it is when every axis is within 1% of 1.5 mm, otherwise resampled
+  by PyTorch's trilinear interpolation (`align_corners=False`) to
+  `round(n · s / 1.5)` voxels;
+* cropped to the voxels above -500 HU with an 8-voxel margin; the window
+  and z-score of the model's `model.json`; a crop shorter than the patch
+  padded at its end with its smallest value;
+* windows of 160 voxels at a step of 0.8 (starts rounded half to even, as
+  Python rounds), and the **softmax probabilities** of each window, not its
+  logits, summed under a Gaussian (sigma = patch / 8, centred at
+  (p - 1) / 2);
+* at the model's spacing, the argmax of the sums; resampled, the mean
+  probabilities sampled at every scan voxel's place on the model grid
+  (`grid_sample`, bilinear, border padding; `(j + 0.5) · L / N - 0.5`), the
+  argmax there, through the streaming export of the nnU-Net models
+  (`autoseg::export`, fed this map), so the probabilities of the whole scan
+  are never held;
+* pieces smaller than the model's `min_component_mm3` removed, by 26-connected
+  component (`fennec_abdomen14`: 337.5 mm³; `fennec_organs9`: the brain,
+  bladder and prostate only).
+
+The models are downloaded once from the official Hugging Face repository
+(`amine0110/fennecseg`), each at the immutable tag of its release, into
+`<models>/fennecseg/fennecseg-<name>-v<version>/`, the layout the reference
+library itself uses for a local model folder. `tests/data/fennec-ops.*`
+holds the reference library's own labels of two synthetic CTs (one at the
+model's spacing, one resampled) for a small network of the same
+architecture; the engine's tests hold its pipeline to them (at most one
+voxel in a thousand may differ, where two classes tie to the rounding; none
+does today).
+
 ## Compute engines
 
 **CPU.** The nnU-Net family runs on hand-written kernels
@@ -661,7 +710,9 @@ NVIDIA Open Model License (commercial use allowed, with attribution and its
 conditions). For non-commercial use only: the nnU-Net v1 models (CC BY-NC
 4.0, and the licences of the challenge data they were trained on),
 NV-Segment-CTMR (NVIDIA's non-commercial licence), and TotalSegmentator's
-licensed models without a commercial licence. The section and the model
+licensed models without a commercial licence. FennecSeg's code and weights
+are Apache-2.0 (trained on the TotalSegmentator dataset, CC BY 4.0, and
+`fennec_limbs28` also on ENHANCE.PET, CC BY 4.0). The section and the model
 manager say which applies, in the warning colour when it is not an open
 licence.
 
@@ -670,7 +721,9 @@ Segmentation of 104 Anatomic Structures in CT Images*, Radiology: AI 2023
 (<https://doi.org/10.1148/ryai.230024>); D'Antonoli et al.,
 *TotalSegmentator MRI*, Radiology 2025; Häntze et al., *MRSegmentator*,
 Radiology 2025; Hofmanninger et al., Eur Radiol Exp 4, 50 (2020); Pai et al.,
-*CT-FM*, 2025; He et al., *VISTA3D*, CVPR 2025; and Isensee et al., *nnU-Net*,
+*CT-FM*, 2025; He et al., *VISTA3D*, CVPR 2025; Mokhtari & Mokhtari,
+*FennecSeg: Compact CT Segmentation Models that Match TotalSegmentator at a
+Fraction of the Compute*, arXiv:2611.38223; and Isensee et al., *nnU-Net*,
 Nature Methods 2021 (<https://doi.org/10.1038/s41592-020-01323-z>).
 
 ## Troubleshooting
