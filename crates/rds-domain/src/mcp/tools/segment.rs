@@ -107,6 +107,11 @@ pub struct OrgansArgs {
     pub stats_aggregation: Option<String>,
     #[serde(default)]
     pub stats_include_incomplete: bool,
+    /// Scale the whole image to 0..1 by its own minimum and maximum before
+    /// the values are taken (upstream's statistics_normalized_intensities),
+    /// for images whose values have no fixed scale, such as MR.
+    #[serde(default)]
+    pub stats_normalized: bool,
     /// Add the voxel count, standard deviation, minimum, maximum, centroid
     /// and bounding box (voxel indices of the series) per structure.
     #[serde(default)]
@@ -207,7 +212,6 @@ pub fn segment_organs(core: &mut Core, a: OrgansArgs, p: &Progress) -> Result<Va
         )?;
     }
     let volume = core.session.volume(&a.dataset, series, p)?;
-    let roi = task.roi_subset.clone();
     let opts = zoo::RunOptions {
         device: core.session.config.device_pref(),
         parts,
@@ -222,11 +226,10 @@ pub fn segment_organs(core: &mut Core, a: OrgansArgs, p: &Progress) -> Result<Va
         let s = crate::workflow::totalseg::statistics(
             &result,
             &volume,
-            &roi,
             &crate::autoseg::stats::StatsOptions {
                 aggregation,
                 exclude_at_border: !a.stats_include_incomplete,
-                normalized: false,
+                normalized: a.stats_normalized,
                 extra: a.statistics_extra,
             },
         );
@@ -296,7 +299,11 @@ pub fn segment_organs(core: &mut Core, a: OrgansArgs, p: &Progress) -> Result<Va
     });
     if let Some(s) = statistics {
         out["statistics"] = json!(s);
-        out["statistics_unit"] = json!({ "volume": "mm3", "intensity": aggregation.key() });
+        out["statistics_unit"] = json!({
+            "volume": "mm3",
+            "intensity": aggregation.key(),
+            "normalized": a.stats_normalized,
+        });
     }
     Ok(out)
 }

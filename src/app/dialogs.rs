@@ -540,6 +540,12 @@ impl ViewerApp {
                     "--statistics_extra: voxel count, standard deviation, minimum, maximum, \
                  centroid and bounding box (voxel indices of the series)",
                 );
+            ui.checkbox(&mut p.stats.normalized, "values scaled to 0-1")
+                .on_hover_text(
+                    "statistics_normalized_intensities: the whole image scaled to 0-1 by its own \
+                     minimum and maximum first, for images whose values have no fixed scale, \
+                     such as MR",
+                );
             if ui
                 .add_enabled(n_phases == 1, egui::Button::new("💾 Save statistics.json"))
                 .on_hover_text(
@@ -1155,8 +1161,9 @@ const JSON_FILES: pick::Filter = pick::Filter {
 
 impl ViewerApp {
     /// *Save statistics.json* of the waiting result: upstream's statistics
-    /// of every class of the model (or of its ROI subset) on the series it
-    /// ran on, which must still be on screen.
+    /// of every class of the model (or of the ROI subset the run had,
+    /// whatever the section offers now) on the series it ran on, which must
+    /// still be on screen.
     fn save_autoseg_statistics(&mut self) {
         let Some(p) = &self.autoseg_pending else {
             return;
@@ -1171,13 +1178,7 @@ impl ViewerApp {
         let Some(study) = self.slots[p.slot].study.as_ref() else {
             return;
         };
-        let roi = self
-            .autoseg_dialog
-            .as_ref()
-            .and_then(|d| d.ts.task_options(&d.model).ok())
-            .map(|t| t.roi_subset)
-            .unwrap_or_default();
-        let stats = workflow::totalseg::statistics(result, &study.volume, &roi, &p.stats);
+        let stats = workflow::totalseg::statistics(result, &study.volume, &p.stats);
         let text = autoseg::stats::statistics_json(&stats);
         self.ask_save(
             "Save the statistics",

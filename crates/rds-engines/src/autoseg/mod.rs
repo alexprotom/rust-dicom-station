@@ -232,6 +232,11 @@ pub struct AutosegResult {
     /// `--statistics` of the classes, when the caller computed them
     /// ([`stats::of_result`]); empty otherwise.
     pub statistics: Vec<stats::ClassStats>,
+    /// The classes the run was asked for (`--roi_subset`,
+    /// [`TaskOptions::roi_subset`]); empty: every class of the table. The
+    /// result carries it so that what is said of the run later
+    /// ([`stats::of_result`]) is about the run, not about choices made since.
+    pub roi_subset: Vec<String>,
     /// Registry key of the model that ran (`zoo::AutoModel::key`).
     pub model: String,
     /// The model's name as the interface shows it.
@@ -374,6 +379,7 @@ pub fn run(
         organs,
         extra,
         statistics: Vec::new(),
+        roi_subset: opts.task.roi_subset.clone(),
         model: task.key.to_string(),
         model_label: task.label.to_string(),
         classes,

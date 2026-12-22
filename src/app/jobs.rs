@@ -694,7 +694,6 @@ impl ViewerApp {
                 r.statistics = autoseg::stats::of_result(
                     &r,
                     vol,
-                    &[],
                     &autoseg::stats::StatsOptions {
                         exclude_at_border: false,
                         ..Default::default()

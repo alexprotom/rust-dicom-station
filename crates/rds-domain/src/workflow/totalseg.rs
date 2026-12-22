@@ -67,15 +67,10 @@ pub fn resolve_classes(model: &AutoModel, names: &[String]) -> Result<Vec<String
     Ok(out)
 }
 
-/// `--statistics` of a run on `volume`, for the classes of `roi` (all when
-/// empty).
-pub fn statistics(
-    result: &AutosegResult,
-    volume: &Volume,
-    roi: &[String],
-    opts: &StatsOptions,
-) -> Vec<ClassStats> {
-    stats::of_result(result, volume, roi, opts)
+/// `--statistics` of a run on `volume`, for the classes the run was asked
+/// for.
+pub fn statistics(result: &AutosegResult, volume: &Volume, opts: &StatsOptions) -> Vec<ClassStats> {
+    stats::of_result(result, volume, opts)
 }
 
 /// Statistics as JSON values, one object per class in the table's order

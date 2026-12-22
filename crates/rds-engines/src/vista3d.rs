@@ -1250,6 +1250,7 @@ pub fn run(
         organs,
         extra: Vec::new(),
         statistics: Vec::new(),
+        roi_subset: Vec::new(),
         model: which.key().to_string(),
         model_label: which.label().to_string(),
         classes,
