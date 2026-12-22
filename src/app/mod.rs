@@ -251,7 +251,7 @@ struct AutosegPending {
     tg263: bool,
     /// How *Save statistics* computes them (TotalSegmentator's
     /// `--stats_aggregation`, `--stats_include_incomplete`,
-    /// `--statistics_extra`).
+    /// `--statistics_extra`, `statistics_normalized_intensities`).
     stats: autoseg::stats::StatsOptions,
 }
 

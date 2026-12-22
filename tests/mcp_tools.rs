@@ -174,7 +174,8 @@ fn the_configuration_rules_are_enforced() {
     let e = fail(
         &mut one,
         "segment_organs",
-        json!({"dataset": "ds1", "model": "total", "roi_subset": ["liver"], "statistics": true}),
+        json!({"dataset": "ds1", "model": "total", "roi_subset": ["liver"], "statistics": true,
+               "stats_normalized": true}),
     );
     assert!(e.contains("allow_model_download"), "{e}");
     // The class tables need nothing on disk.

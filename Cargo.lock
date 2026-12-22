@@ -6747,7 +6747,7 @@ dependencies = [
 
 [[package]]
 name = "rds-domain"
-version = "0.12.19"
+version = "0.12.20"
 dependencies = [
  "anyhow",
  "axum",
@@ -7069,7 +7069,7 @@ dependencies = [
 
 [[package]]
 name = "rust-dicom-station"
-version = "0.12.19"
+version = "0.12.20"
 dependencies = [
  "anyhow",
  "burn",

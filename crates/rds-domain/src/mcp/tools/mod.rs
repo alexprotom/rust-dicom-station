@@ -117,8 +117,8 @@ registry! {
          options: roi_subset (only these structures, cropped to their region first), \
          robust_crop, body_seg, remove_small_blobs_mm3, derived_masks (the body models' body \
          and skin), and statistics (volume and mean or median value per structure, as its \
-         statistics.json). Weights must already be present unless downloads are allowed in \
-         the configuration."),
+         statistics.json; stats_normalized scales the image to 0..1 first). Weights must \
+         already be present unless downloads are allowed in the configuration."),
     "model_classes" => (segment::ModelClassesArgs, segment::model_classes, false,
         "Class tables and the reverse: for models (keys from list_models) every class with its \
          label, TG-263 name and sub-model; for structures (class or TG-263 names) every model \

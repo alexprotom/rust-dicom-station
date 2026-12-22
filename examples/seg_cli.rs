@@ -464,7 +464,7 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
     }
     if let Some(path) = &statistics {
         let t = std::time::Instant::now();
-        let s = totalseg::statistics(&result, vol, &task.roi_subset, &stats);
+        let s = totalseg::statistics(&result, vol, &stats);
         std::fs::write(path, rds_stats_text(&s))?;
         written.push(path.display().to_string());
         eprintln!(

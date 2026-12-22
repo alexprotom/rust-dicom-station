@@ -250,13 +250,14 @@ pub fn basic_statistics(
 
 /// [`basic_statistics`] of a run's result: every class of its label map in
 /// its table's order (the derived masks a run carries beside the map are
-/// not among upstream's statistics), only `roi` when it names any.
+/// not among upstream's statistics), only those of its ROI subset when it
+/// was run with one ([`super::AutosegResult::roi_subset`]).
 pub fn of_result(
     result: &super::AutosegResult,
     volume: &Volume,
-    roi: &[String],
     opts: &StatsOptions,
 ) -> Vec<ClassStats> {
+    let roi = &result.roi_subset;
     let classes: Vec<(u8, &str)> = result
         .classes
         .iter()
@@ -485,6 +486,51 @@ mod tests {
             let text: Value = serde_json::from_str(&statistics_json(&got)).unwrap();
             for s in &got {
                 assert!(close(&text[&s.name], &f[name][&s.name]), "{name} text");
+            }
+        }
+    }
+
+    /// A run's statistics are of the classes it was asked for, which its
+    /// result carries: a run with a ROI subset gives those and no others.
+    #[test]
+    fn a_results_statistics_follow_the_subset_it_was_run_with() {
+        static CLASSES: [&str; 4] = ["liver", "spleen", "kidney_left", "pancreas"];
+        let (vol, labels, _) = fixture_volume();
+        let mut result = super::super::AutosegResult {
+            labels,
+            dims: vol.dims,
+            organs: Vec::new(),
+            extra: Vec::new(),
+            statistics: Vec::new(),
+            roi_subset: Vec::new(),
+            model: "total".into(),
+            model_label: String::new(),
+            classes: &CLASSES,
+            device: String::new(),
+            elapsed_secs: 0.0,
+            frame_of_reference_uid: String::new(),
+            volume_dims: vol.dims,
+            notes: Vec::new(),
+        };
+        let f = &ops_fixture()["stats"]["results"];
+        for (name, subset, want) in [
+            ("mean", vec![], &CLASSES[..]),
+            (
+                "roi",
+                vec!["Kidney_Left", "liver"],
+                &["liver", "kidney_left"][..],
+            ),
+        ] {
+            result.roi_subset = subset.into_iter().map(String::from).collect();
+            let got = of_result(&result, &vol, &StatsOptions::default());
+            let names: Vec<&str> = got.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, want, "{name}");
+            for s in &got {
+                assert!(
+                    close(&class_json(s), &f[name][&s.name]),
+                    "{name} / {}",
+                    s.name
+                );
             }
         }
     }

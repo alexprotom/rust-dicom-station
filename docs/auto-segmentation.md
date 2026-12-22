@@ -149,12 +149,13 @@ as a tick list with its volume and the mean value inside it (`*` where it
 reaches within three voxels of the image's edge and may be cut off;
 *All* / *None*), and what the checked ones become. A **Statistics** row
 saves TotalSegmentator's `statistics.json` of the run (mean or median, the
-edge structures included or not, the extra figures) for a run on one
-series. While the fold waits, the ticked classes are drawn over the views of
-the workspace the run was on, in their colours (for a run over a 4D group,
-the phase on screen), so what *Add* will keep is seen before it is kept;
-ticking and unticking redraws them at once, and nothing is in the study
-until *Add*:
+edge structures included or not, the extra figures, the values scaled to 0-1
+or as they are) for a run on one series; a run of *Only these structures*
+gives those it was run with, whatever is typed since. While the fold waits,
+the ticked classes are drawn over the views of the workspace the run was on,
+in their colours (for a run over a 4D group, the phase on screen), so what
+*Add* will keep is seen before it is kept; ticking and unticking redraws
+them at once, and nothing is in the study until *Add*:
 
 * **Output ▸ segments** - ordinary editable segmentations in the
   segmentation series bound to the displayed image series: brush/erase/grow
@@ -690,7 +691,7 @@ label rules); the front ends share `workflow::totalseg`.
 | `--body_seg` | *Run on the body's region only*; `--body-seg`; `body_seg` |
 | `--remove_small_blobs [mm3]` | *Remove pieces up to*; `--remove-small-blobs [MM3]`; `remove_small_blobs_mm3` |
 | `body.nii.gz`, `skin.nii.gz` (`--no_derived_masks`) | the CT body models' classes 3 and 4; `--no-derived-masks`; `derived_masks` |
-| `--statistics`, `--stats_aggregation`, `--stats_include_incomplete`, `--statistics_extra` | Results fold *Statistics*; `--statistics FILE` ...; MCP `statistics` |
+| `--statistics`, `--stats_aggregation`, `--stats_include_incomplete`, `--statistics_extra`; the Python API's `statistics_normalized_intensities` | Results fold *Statistics*; `--statistics FILE` ..., `--stats-normalized`; MCP `statistics` ..., `stats_normalized` |
 | `totalseg_get_modality [-n]` | *Image information ▸ Modality by the image*; `seg_cli --modality [--normalized]`; MCP `estimate_modality` |
 | `totalseg_info`, `--list-tasks`, `--list-classes`; MCP `get_class_options` | `seg_cli --list`, `--classes KEY`, `--find NAME`; MCP `list_models`, `model_classes` |
 | `--report` | `seg_cli --report FILE` |
@@ -747,11 +748,13 @@ mean value inside (or the median), to five decimals; a class within three
 voxels of any face of the image gets zeros as possibly incomplete unless
 the edge ones are asked for; the extra figures are the voxel count, the
 standard deviation, minimum and maximum, the centroid and the inclusive
-bounding box. Two documented differences: they are computed on the scan's
-own grid whatever the model's resolution (2.18 computes them on the 3 mm
-grid for `--fast`; its streaming release on the input's grid, as here), and
-the centroid and box are indices of the series' own grid `[i, j, k]`
-(column, row, slice), not of TotalSegmentator's reoriented NIfTI.
+bounding box. Normalised, the whole image is scaled to 0..1 by its own
+minimum and maximum before any value is taken, for images whose values have
+no fixed scale, such as MR. Two documented differences: they are computed on
+the scan's own grid whatever the model's resolution (2.18 computes them on
+the 3 mm grid for `--fast`; its streaming release on the input's grid, as
+here), and the centroid and box are indices of the series' own grid
+`[i, j, k]` (column, row, slice), not of TotalSegmentator's reoriented NIfTI.
 
 **Modality by the image** (`autoseg/modality.rs`, `totalseg_get_modality`):
 five XGBoost classifiers, one per fold, vote CT or MR on the image's mean,
