@@ -496,6 +496,8 @@ pub fn run(
         labels,
         dims: volume.dims,
         organs,
+        extra: Vec::new(),
+        statistics: Vec::new(),
         model: model.key().to_string(),
         model_label: model.label().to_string(),
         classes,

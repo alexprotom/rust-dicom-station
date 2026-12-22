@@ -77,6 +77,8 @@ fn every_tool_has_a_schema_and_a_description() {
         "synthesize_ct",
         "evaluate_sct",
         "estimate_body",
+        "model_classes",
+        "estimate_modality",
     ] {
         assert!(names.contains(&must), "{must} is a tool");
     }
@@ -147,6 +149,52 @@ fn the_configuration_rules_are_enforced() {
         e.contains("FennecLens") && e.contains("allow_model_download"),
         "{e}"
     );
+    // And estimate_modality, for TotalSegmentator's classifiers.
+    let e = fail(&mut one, "estimate_modality", json!({"dataset": "ds1"}));
+    assert!(
+        e.contains("modality") && e.contains("allow_model_download"),
+        "{e}"
+    );
+    // A misspelt ROI subset is named, with the class meant, before anything
+    // is downloaded; a ROI subset on a model that takes none is refused.
+    let e = fail(
+        &mut one,
+        "segment_organs",
+        json!({"dataset": "ds1", "model": "total", "roi_subset": ["livr", "Kidney_L"]}),
+    );
+    assert!(e.contains("did you mean 'liver'"), "{e}");
+    let e = fail(
+        &mut one,
+        "segment_organs",
+        json!({"dataset": "ds1", "model": "lung_vessels", "roi_subset": ["liver"]}),
+    );
+    assert!(e.contains("roi_subset"), "{e}");
+    // A valid one reaches the download check, which counts the parts it
+    // needs and the crop model.
+    let e = fail(
+        &mut one,
+        "segment_organs",
+        json!({"dataset": "ds1", "model": "total", "roi_subset": ["liver"], "statistics": true}),
+    );
+    assert!(e.contains("allow_model_download"), "{e}");
+    // The class tables need nothing on disk.
+    let v = call(
+        &mut one,
+        "model_classes",
+        json!({"models": ["total"], "structures": ["Kidney_L", "skin"]}),
+    );
+    let classes = v["models"][0]["classes"].as_array().unwrap();
+    assert_eq!(classes.len(), 117);
+    assert_eq!(classes[4]["name"], "liver");
+    assert_eq!(classes[4]["part"], "organs");
+    assert_eq!(v["models"][0]["takes_roi_subset"], true);
+    let kidney = v["structures"][0]["models"].as_array().unwrap();
+    assert!(kidney
+        .iter()
+        .any(|m| m["model"] == "total_fast" && m["class"] == "kidney_left"));
+    let skin = v["structures"][1]["models"].as_array().unwrap();
+    assert!(skin.iter().any(|m| m["model"] == "body" && m["label"] == 4));
+    assert!(fail(&mut one, "model_classes", json!({})).contains("name models"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

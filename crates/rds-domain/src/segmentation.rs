@@ -190,6 +190,47 @@ impl Segmentation {
         segs
     }
 
+    /// [`Self::from_label_map_many`] for an automatic segmentation's result:
+    /// the classes of its label map, and those it carries beside it because
+    /// they overlap the others (the `body` task's derived `body` and `skin`,
+    /// [`crate::autoseg::AutosegResult::extra`]), in the order asked for.
+    pub fn from_autoseg(
+        result: &crate::autoseg::AutosegResult,
+        classes: &[(u8, String, [u8; 3])],
+    ) -> Vec<Self> {
+        let (extra, plain): (Vec<_>, Vec<_>) = classes
+            .iter()
+            .cloned()
+            .enumerate()
+            .partition(|(_, (l, _, _))| result.extra_mask(*l).is_some());
+        let plain_classes: Vec<(u8, String, [u8; 3])> =
+            plain.iter().map(|(_, c)| c.clone()).collect();
+        let mut made: Vec<(usize, Segmentation)> = plain
+            .iter()
+            .map(|(i, _)| *i)
+            .zip(Self::from_label_map_many(
+                result.dims,
+                &result.labels,
+                &plain_classes,
+            ))
+            .collect();
+        for (i, (l, name, color)) in extra {
+            let mask = result.extra_mask(l).unwrap_or_default();
+            let mut seg = Segmentation::new(name, color, result.dims);
+            let [nx, ny, _] = result.dims;
+            for (v, &m) in mask.iter().enumerate() {
+                if m != 0 {
+                    seg.mask[v] = 1;
+                    seg.count += 1;
+                    seg.touch(v % nx, (v / nx) % ny, v / (nx * ny));
+                }
+            }
+            made.push((i, seg));
+        }
+        made.sort_by_key(|(i, _)| *i);
+        made.into_iter().map(|(_, s)| s).collect()
+    }
+
     #[inline]
     fn touch(&mut self, i: usize, j: usize, k: usize) {
         match &mut self.bbox {

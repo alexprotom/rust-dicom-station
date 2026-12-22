@@ -484,6 +484,7 @@ fn dice_rows(
         device: opts.device,
         parts: None,
         export: Default::default(),
+        task: Default::default(),
     };
     let ct = like(
         sct,

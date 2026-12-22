@@ -490,6 +490,16 @@ across them or carrying a dose from one to the other. *Copy* puts the whole
 report on the clipboard; *Read again* re-reads the headers after the files
 on disk have changed.
 
+*Modality by the image (TotalSegmentator)*, folded under the report, asks
+whether the image's values look like a CT's or an MR's: TotalSegmentator's
+`totalseg_get_modality`, five XGBoost classifiers on the image's mean,
+spread and range (or, ticked *By the structures*, on normalised values
+inside 16 structures the MR `total` model finds, for an image whose values
+were rescaled). *▶ Ask the image* answers with the share of the classifiers
+that agree and whether the header's Modality says the same (in amber when
+it does not); the classifiers, under 1 MB, are downloaded on the first run
+([auto-segmentation.md](auto-segmentation.md#totalsegmentators-options-and-tools)).
+
 *Body estimates (FennecLens)*, folded under the report, asks the CT itself
 what its header may not say: the age, sex, weight and height of the adult
 in it, estimated by FennecLens (six FennecSeg segmentation models, about 400

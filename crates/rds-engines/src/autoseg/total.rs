@@ -387,6 +387,11 @@ pub static MRSEGMENTATOR_FOLD0: NnTask = NnTask {
 /// The body tasks' two classes, CT and MR alike.
 pub const CLASSES_BODY: [&str; 2] = ["body_trunc", "body_extremities"];
 
+/// The CT body tasks' result with TotalSegmentator's derived masks: its two
+/// classes, then `body` (their union) and `skin`, which overlap them and so
+/// are carried beside the label map ([`super::AutosegResult::extra`]).
+pub const CLASSES_BODY_DERIVED: [&str; 4] = ["body_trunc", "body_extremities", "body", "skin"];
+
 pub static BODY_FAST: NnTask = NnTask {
     key: "body_fast",
     label: "body, 6 mm",

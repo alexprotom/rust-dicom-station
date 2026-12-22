@@ -113,8 +113,22 @@ registry! {
          segments. model: a key from list_models (TotalSegmentator CT, MR and task models, \
          MRSegmentator, lungmask, MONAI whole body, CT-FM, VISTA-3D, FennecSeg); without it, variant picks a TotalSegmentator CT model: \
          fast (3 mm), high (1.5 mm), preview (6 mm). parts chooses the sub-models of a model \
-         that has them. tg263 names the structures by AAPM TG-263. Weights must already be \
-         present unless downloads are allowed in the configuration."),
+         that has them. tg263 names the structures by AAPM TG-263. TotalSegmentator's own \
+         options: roi_subset (only these structures, cropped to their region first), \
+         robust_crop, body_seg, remove_small_blobs_mm3, derived_masks (the body models' body \
+         and skin), and statistics (volume and mean or median value per structure, as its \
+         statistics.json). Weights must already be present unless downloads are allowed in \
+         the configuration."),
+    "model_classes" => (segment::ModelClassesArgs, segment::model_classes, false,
+        "Class tables and the reverse: for models (keys from list_models) every class with its \
+         label, TG-263 name and sub-model; for structures (class or TG-263 names) every model \
+         that segments one. Nothing is run or downloaded."),
+    "estimate_modality" => (segment::ModalityArgs, segment::estimate_modality, true,
+        "Is a series a CT or an MR, by its image (TotalSegmentator's totalseg_get_modality: five \
+         XGBoost classifiers vote on the image's mean, spread and range, or with method \
+         structures on normalized values inside 16 structures). Returns the answer, the share of \
+         classifiers that give it and whether the header's Modality agrees. The classifiers \
+         (under 1 MB) must be present unless downloads are allowed in the configuration."),
     "segment_body" => (segment::BodyArgs, segment::segment_body, true,
         "Contour the patient outline (EXTERNAL) of one image series. method: classical or \
          model_assisted."),

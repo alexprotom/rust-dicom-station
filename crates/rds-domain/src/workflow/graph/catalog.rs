@@ -1856,6 +1856,18 @@ impl Op {
                             ));
                         }
                     }
+                    if p.roi_crop && !m.takes_roi_subset() {
+                        v.push(format!(
+                            "cropping to the organs works with the TotalSegmentator `total` \
+                             models, not {}",
+                            m.label()
+                        ));
+                    }
+                    if p.remove_small_blobs_mm3
+                        .is_some_and(|x| x.is_nan() || x < 0.0)
+                    {
+                        v.push("small pieces are removed below a volume of 0 mm³ or more".into());
+                    }
                 }
             },
             Op::BodyContour(p) if p.name.trim().is_empty() => {
@@ -2251,9 +2263,44 @@ pub struct AutoSegment {
     /// Name the structures by AAPM TG-263 where a class has a TG-263 name
     /// (an organ given a name of its own keeps that name).
     pub tg263: bool,
+    /// TotalSegmentator's `--roi_subset`, for a `total` model with organs
+    /// listed: the scan is cut to their region first, as a coarse model
+    /// finds it, and only their sub-models run. Off: the whole scan, the
+    /// organs kept afterwards.
+    pub roi_crop: bool,
+    /// `--robust_crop`: crops found by the 3 mm model, not the 6 mm one.
+    pub robust_crop: bool,
+    /// `--body_seg`: a CT model with no crop of its own runs on the body's
+    /// region only.
+    pub body_seg: bool,
+    /// `--remove_small_blobs`: pieces of an organ of at most this many mm³
+    /// are removed; `None` keeps them.
+    pub remove_small_blobs_mm3: Option<f64>,
 }
 
 impl AutoSegment {
+    /// TotalSegmentator's run options of the node, for `model`: the organs
+    /// listed as the ROI subset when [`AutoSegment::roi_crop`] is on and the
+    /// model takes one.
+    pub fn task_options(&self, model: &AutoModel) -> crate::autoseg::TaskOptions {
+        let roi_subset = if self.roi_crop && model.takes_roi_subset() {
+            self.organs
+                .iter()
+                .filter_map(|o| self.label_of(&o.organ))
+                .map(|l| model.classes()[l as usize - 1].to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        crate::autoseg::TaskOptions {
+            roi_subset,
+            robust_crop: self.robust_crop,
+            body_seg: self.body_seg,
+            remove_small_blobs_mm3: self.remove_small_blobs_mm3,
+            no_derived_masks: false,
+        }
+    }
+
     /// The model the node runs; `None` for a key no model has.
     pub fn auto_model(&self) -> Option<AutoModel> {
         if self.model.trim().is_empty() {
@@ -2298,6 +2345,10 @@ impl Default for AutoSegment {
             names: NameClash::Counter,
             device: Device::Auto,
             tg263: false,
+            roi_crop: false,
+            robust_crop: false,
+            body_seg: false,
+            remove_small_blobs_mm3: None,
         }
     }
 }
@@ -3491,5 +3542,25 @@ mod tests {
         // its variant.
         let old: AutoSegment = serde_json::from_str(r#"{"variant": "high_v3"}"#).unwrap();
         assert_eq!(old.auto_model().map(|m| m.key()), Some("total_v3"));
+        assert!(!old.roi_crop && old.remove_small_blobs_mm3.is_none());
+        // TotalSegmentator's options: the organs become the ROI subset of a
+        // `total` model only.
+        let crop = AutoSegment {
+            roi_crop: true,
+            robust_crop: true,
+            remove_small_blobs_mm3: Some(200.0),
+            ..AutoSegment::default()
+        };
+        let m = crop.auto_model().unwrap();
+        let t = crop.task_options(&m);
+        assert_eq!(t.roi_subset, ["heart"]);
+        assert!(t.robust_crop && t.remove_small_blobs_mm3 == Some(200.0));
+        assert!(Op::AutoSegment(crop.clone()).param_problems().is_empty());
+        let other = AutoSegment {
+            model: "lung_vessels".into(),
+            organs: vec![],
+            ..crop
+        };
+        assert_eq!(Op::AutoSegment(other).param_problems().len(), 1);
     }
 }

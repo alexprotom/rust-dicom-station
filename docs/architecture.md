@@ -167,9 +167,11 @@ rust-dicom-station
 │   │   a margin per operand and on the result (six patient directions, exact
 │   │   ellipsoids), crop, fill / smooth / prune
 │   ├── Surfaces: contour and mask ▶ meshes (scanline fill, surface nets, smoothing)
-│   ├── Auto-segmentation - one registry of 90 models: TotalSegmentator (nnU-Net)
-│   │   CT v2 / v3, MR, body, 26 task models and 17 licensed ones (crop cascade,
-│   │   fold ensembles, post-processing), the nnU-Net v1 tumour models (one fold
+│   ├── Auto-segmentation - one registry of 93 models: TotalSegmentator (nnU-Net)
+│   │   CT v2 / v3, MR, body, 28 task models and 18 licensed ones (crop cascade,
+│   │   fold ensembles, post-processing; its ROI subset, robust and body crops,
+│   │   small-piece removal, derived body / skin, statistics, the CT-or-MR
+│   │   XGBoost classifier), the nnU-Net v1 tumour models (one fold
 │   │   by HTTP range out of each archive), MRSegmentator, lungmask (2-D U-Net),
 │   │   MONAI whole body and CT-FM (SegResNet), VISTA-3D and NV-Segment-CTMR
 │   │   automatic, the user's own nnU-Net v2 folders; TG-263 naming; CPU (im2col
@@ -594,6 +596,7 @@ src/
                       acquisition of the displayed series (imginfo), what wants
                       a second look, and what two workspaces disagree about;
                       its Body estimates fold (FennecLens, workflow/body.rs)
+                      and its Modality by the image fold (workflow/totalseg.rs)
     dose_est.rs       the Dose analysis module: the dose metrics table of
                       the ticked structures against one dose (physical /
                       effective), recomputed whenever they change
@@ -916,6 +919,11 @@ src/
                       header's PatientAge / Sex / Weight / Size beside them
                       (the viewer only), the rows, and the MCP answer (age
                       capped at "90 or over", no header values)
+    totalseg.rs       TotalSegmentator's tools for every front end: structure
+                      names (class or TG-263) resolved for a ROI subset with
+                      the closest class named, statistics of a run, class
+                      tables and the models of a structure, the modality
+                      estimate
     graph/            user workflows: the steps above (and the engines, loading,
                       export) as nodes of a graph the user draws and saves
                       (docs/workflows.md)
@@ -990,6 +998,7 @@ crates/            the workspace's library crates; lib.rs re-exports their
                         safetensors conversion (ConvertSpec), the
                         converted-weight cache read tensor by tensor
       pickle.rs         native PyTorch checkpoint (.pth / .pt / .bin) reader
+      ubjson.rs         Universal Binary JSON (XGBoost's model files) as JSON
       device.rs         DevicePref (Auto / GPU / CPU), the inference device
                         opened adapter by adapter and self-tested (its wgpu
                         device and queue kept for the viewer's own shaders),
@@ -1013,10 +1022,17 @@ crates/            the workspace's library crates; lib.rs re-exports their
                       MRSegmentator)                                               Seg
       mod.rs            public API: run(task), the result, organ hits
       task.rs           a model as data (parts with label tables, folds, step,
-                        crop rule, post-processing); the crop cascade
+                        crop rule, post-processing); the crop cascade, and
+                        TaskOptions: TotalSegmentator's ROI subset, robust
+                        and body crops, small-piece removal, derived masks
       total.rs          the total / total_v3 / total_mr / body / MRSegmentator tasks
-      tasks.rs          the 26 catalogue tasks, generated from upstream's tables
-      post.rs           body and vertebrae_pp post-processing
+      tasks.rs          the 28 catalogue tasks (and 18 licensed), from upstream's tables
+      post.rs           body, vertebrae_pp and vertebrae_pp_refined
+                        post-processing, remove_small_blobs, the skin
+      stats.rs          --statistics (get_basic_statistics): volume, mean or
+                        median, the edge rule, the extra figures
+      modality.rs       totalseg_get_modality: XGBoost classifiers (UBJSON)
+                        on the image's values or normalised structure medians
       classes.rs        117-class tables (v2, v3), organ colours by name
       config.rs         nnU-Net plans.json parsing, both formats, inherits_from,
                         2.9.0's per-stage class lists

@@ -47,6 +47,11 @@ pub struct RunOptions {
     /// How an nnU-Net model's labels reach the scan's grid (the exact
     /// export unless told otherwise); the other families are unaffected.
     pub export: autoseg::Export,
+    /// TotalSegmentator's run options: the ROI subset, the robust and body
+    /// crops for the nnU-Net tasks that take them
+    /// ([`AutoModel::takes_roi_subset`], ...); the removal of small pieces
+    /// for any model.
+    pub task: autoseg::TaskOptions,
 }
 
 impl AutoModel {
@@ -195,9 +200,13 @@ impl AutoModel {
         }
     }
 
-    /// Label `l` of the output is `classes()[l - 1]`.
+    /// Label `l` of the output is `classes()[l - 1]`: for the CT body
+    /// tasks their two classes and the derived `body` and `skin`.
     pub fn classes(&self) -> &'static [&'static str] {
         match self {
+            AutoModel::Nn(t) if t.post == autoseg::task::Post::Body => {
+                &autoseg::total::CLASSES_BODY_DERIVED
+            }
             AutoModel::Nn(t) => t.classes,
             AutoModel::Lungmask(m) => m.classes(),
             AutoModel::SegRes(m) => m.classes(),
@@ -235,11 +244,50 @@ impl AutoModel {
         }
     }
 
+    /// Whether `--roi_subset` applies: the TotalSegmentator `total` tasks.
+    pub fn takes_roi_subset(&self) -> bool {
+        matches!(self, AutoModel::Nn(t) if autoseg::task::takes_roi_subset(t))
+    }
+
+    /// Whether `--robust_crop` changes anything: a task cropped by the 6 mm
+    /// `total` model, or one that takes a ROI subset.
+    pub fn takes_robust_crop(&self) -> bool {
+        use autoseg::task::CropBy;
+        match self {
+            AutoModel::Nn(t) => {
+                autoseg::task::takes_roi_subset(t)
+                    || t.crop.is_some_and(|c| c.by == CropBy::Total6mm)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `--body_seg` applies: a CT nnU-Net task with no crop of its
+    /// own.
+    pub fn takes_body_seg(&self) -> bool {
+        matches!(self, AutoModel::Nn(t) if t.crop.is_none() && t.modality == Modality::Ct)
+    }
+
     /// Bytes still to download before the model runs offline (sub-models
     /// left out by `parts` not counted).
     pub fn download_needed(&self, parts: Option<&[bool]>, root: &Path) -> u64 {
         match self {
             AutoModel::Nn(t) => autoseg::download_needed(t, parts, root),
+            _ => self.download_needed_with(parts, &autoseg::TaskOptions::default(), root),
+        }
+    }
+
+    /// [`AutoModel::download_needed`] for a run with TotalSegmentator's
+    /// options: the coarse model a ROI subset or a body crop runs, only the
+    /// parts a ROI subset needs.
+    pub fn download_needed_with(
+        &self,
+        parts: Option<&[bool]>,
+        task: &autoseg::TaskOptions,
+        root: &Path,
+    ) -> u64 {
+        match self {
+            AutoModel::Nn(t) => autoseg::download_needed_with(t, parts, task, root),
             AutoModel::Lungmask(m) => unet2d::download_needed(*m, root),
             AutoModel::SegRes(m) => segresnet::download_needed(*m, root),
             AutoModel::Vista(m) => vista3d::download_needed_for(m.weights(), root),
@@ -256,23 +304,36 @@ impl AutoModel {
         root: &Path,
         progress: &Progress,
     ) -> Result<AutosegResult> {
-        match self {
-            AutoModel::Nn(t) => autoseg::run(
-                volume,
-                t,
-                &NnOptions {
-                    device: opts.device,
-                    parts: opts.parts.clone(),
-                    export: opts.export,
-                },
-                root,
-                progress,
-            ),
+        let other = match self {
+            AutoModel::Nn(t) => {
+                return autoseg::run(
+                    volume,
+                    t,
+                    &NnOptions {
+                        device: opts.device,
+                        parts: opts.parts.clone(),
+                        export: opts.export,
+                        task: opts.task.clone(),
+                    },
+                    root,
+                    progress,
+                )
+            }
             AutoModel::Lungmask(m) => unet2d::run(volume, *m, opts.device, root, progress),
             AutoModel::SegRes(m) => segresnet::run(volume, *m, opts.device, root, progress),
             AutoModel::Vista(m) => vista3d::run(volume, *m, opts.device, root, progress),
             AutoModel::Fennec(m) => fennec::run(volume, *m, opts.device, root, progress),
+        };
+        let mut r = other?;
+        // `--remove_small_blobs` on the scan's grid for the other families.
+        if let Some(mm3) = opts.task.remove_small_blobs_mm3 {
+            let [nx, ny, nz] = volume.dims;
+            let voxel = autoseg::post::voxel_mm3_f32(volume.spacing);
+            if autoseg::post::remove_small_blobs(&mut r.labels, [nz, ny, nx], mm3 / voxel) > 0 {
+                r.organs = autoseg::organ_hits(&r.labels, volume.spacing, r.classes);
+            }
         }
+        Ok(r)
     }
 }
 

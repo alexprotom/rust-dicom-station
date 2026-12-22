@@ -268,6 +268,39 @@ fn every_widget_of_the_module_sections_has_a_name() {
     assert_all_named(&ui, "the module sections, unfolded");
 }
 
+/// *Auto-segmentation* offers TotalSegmentator's own options for the
+/// model chosen: a ROI subset with a misspelt structure names the one meant
+/// and holds the run back until it is right; every widget has a name.
+#[test]
+fn the_auto_segmentation_offers_totalsegmentators_options() {
+    let _turn = turn();
+    let mut ui = with_phantom(false);
+    let out = common::target_dir("ui-test-out");
+    for step in [
+        r#"{"click": {"label": "Modules", "role": "button"}}"#,
+        r#"{"click": {"label": "Structure auto tools", "role": "checkbox"}}"#,
+        r#"{"key": "Escape"}"#,
+        r#"{"click": {"label": "Structure auto tools", "role": "button"}}"#,
+        r#"{"click": {"contains": "Auto-segmentation", "role": "button"}}"#,
+        r#"{"click": {"label": "TotalSegmentator options", "role": "button"}}"#,
+        r#"{"expect": "Run on the body's region only"}"#,
+        r#"{"expect": "Remove pieces up to"}"#,
+        r#"{"click": {"label": "Only these structures", "role": "checkbox"}}"#,
+        r#"{"expect": {"contains": "name the structures to segment"}}"#,
+        r#"{"click": {"contains": "Class names of the model"}}"#,
+        r#"{"type": "livr, Kidney_L"}"#,
+        r#"{"expect": {"contains": "did you mean 'liver'"}}"#,
+    ] {
+        ui.run_step(&serde_json::from_str(step).unwrap(), &out)
+            .unwrap_or_else(|e| panic!("{step}: {e:#}\n{}", ui.tree_text()));
+    }
+    let segment = ui
+        .find(&Target::containing("▶ Segment").role("button"))
+        .unwrap();
+    assert!(segment.disabled, "the run should wait:\n{}", ui.tree_text());
+    assert_all_named(&ui, "the auto-segmentation with TotalSegmentator's options");
+}
+
 /// *Dose and plan display*: the colorwash's scale (map, range, steps,
 /// bands) and the isodose ladder are there and named, a level can be
 /// removed and added, the map changed, and what was chosen is written to

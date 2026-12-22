@@ -1,15 +1,15 @@
 # Automatic segmentation
 
 One section of the viewer, one command-line tool and one MCP tool run
-**90 automatic segmentation models** from nine published sources, plus any
+**93 automatic segmentation models** from nine published sources, plus any
 nnU-Net v2 model of your own, all re-implemented in Rust: no Python, ONNX
 Runtime or vendor toolkit at build or run time, the same results on the CPU
 or on any GPU through wgpu.
 
 | Source | Models | Network | Licence of the weights |
 |---|---|---|---|
-| [TotalSegmentator](https://github.com/wasserth/TotalSegmentator) (Wasserthal et al., *Radiology: AI* 2023; *MRI*, *Radiology* 2025) | `total` v2 and v3 (CT, 117 structures), `total_mr` (MR, 50), `body` / `body_mr`, and 26 task models (lung vessels and nodules, liver segments and vessels, head and neck, vertebrae, teeth...) | nnU-Net v2 (`PlainConvUNet`, `ResidualEncoderUNet`) | Apache-2.0 (`brain_aneurysm`: CC BY-NC 4.0) |
-| TotalSegmentator's licensed models | 17 tasks: heart chambers at 1.5 mm, coronary arteries, aortic sinuses, annulus and dissection, pulmonary artery landmarks, renal arteries, tissue types, appendicular bones, thigh and shoulder muscles, face, brain structures (CT and MR) | nnU-Net v2 | served by its licence server for your licence number (free for non-commercial use) |
+| [TotalSegmentator](https://github.com/wasserth/TotalSegmentator) (Wasserthal et al., *Radiology: AI* 2023; *MRI*, *Radiology* 2025) | `total` v2 and v3 (CT, 117 structures), `total_mr` (MR, 50), `body` / `body_mr`, and 28 task models (lung vessels and nodules, liver segments and vessels, head and neck, vertebrae, teeth...) | nnU-Net v2 (`PlainConvUNet`, `ResidualEncoderUNet`) | Apache-2.0 (`brain_aneurysm`: CC BY-NC 4.0) |
+| TotalSegmentator's licensed models | 18 tasks: heart chambers at 1.5 mm, coronary arteries (and the earlier model), aortic sinuses, annulus and dissection, pulmonary artery landmarks, renal arteries, tissue types, appendicular bones, thigh and shoulder muscles, face, brain structures (CT and MR) | nnU-Net v2 | served by its licence server for your licence number (free for non-commercial use) |
 | [nnU-Net v1 pretrained models](https://zenodo.org/records/4003545) (Isensee et al., *Nature Methods* 2021) | the Medical Segmentation Decathlon's CT tasks (liver and liver tumour, lung tumour, pancreas and tumour, hepatic vessels and tumour, spleen, colon cancer), BTCV's 13 abdominal organs, KiTS19 kidney and tumour, SegTHOR's thoracic organs at risk | nnU-Net v1 `Generic_UNet` | CC BY-NC 4.0 |
 | [MRSegmentator](https://github.com/hhaentze/MRSegmentator) (Häntze et al., *Radiology* 2025) | 40 structures on MR and CT, five folds | nnU-Net v2 | Apache-2.0 repository, weights in its GitHub release |
 | [lungmask](https://github.com/JoHof/lungmask) (Hofmanninger et al., *Eur Radiol Exp* 2020) | R231 (left / right lung), LTRCLobes (five lobes), their fusion `LTRCLobes_R231`, R231CovidWeb | 2-D U-Net, slice by slice | Apache-2.0 |
@@ -42,8 +42,9 @@ for the model folder given.
 | `total_v3_small_fast`, `total_v3_small` | CT | 117 | 242 MB, 1.77 GB | v3's residual-encoder `small` networks |
 | `total_mr_fast`, `total_mr`, `total_mr_fastest` | MR | 50 | 126 MB, 464 MB, 45 MB | TotalSegmentator MRI, any sequence |
 | `mrsegmentator`, `mrsegmentator_fold0` | CT, MR | 40 | 1.15 GB | five folds averaged, or the first alone |
-| `body_fast`, `body`, `body_mr_fast`, `body_mr` | CT / MR | 2 | 43-233 MB | body and trunk; the body contour tool's guides |
+| `body_fast`, `body`, `body_mr_fast`, `body_mr` | CT / MR | 2 (CT: + `body`, `skin`) | 43-233 MB | body and trunk; the body contour tool's guides; on CT also TotalSegmentator's derived `body` and `skin` |
 | `lung_vessels` | CT | 4 | 365 MB | airways, lung arteries and veins (cropped to the lungs) |
+| `lung_vessels_LEGACY` | CT | 2 | 231 MB | the `lung_vessels` task before TotalSegmentator 2.13: lung vessels, trachea and bronchi (cropped to the lungs) |
 | `lung_nodules` | CT | 2 | 900 MB | lung nodules (residual encoder, cropped to the lungs) |
 | `pleural_pericard_effusion` | CT | 3 | 369 MB | pleural and pericardial effusion, five folds |
 | `trunk_cavities` | CT | 4 | 233 MB | thoracic, abdominal, pelvic cavities, mediastinum |
@@ -56,6 +57,7 @@ for the model folder given.
 | `cerebral_bleed`, `ventricle_parts` | CT | 1, 12 | 460, 368 MB | |
 | `hip_implant` | CT | 1 | 368 MB | |
 | `vertebrae_body`, `vertebrae_pp` | CT | 2, 24 | 234 MB | vertebral bodies and discs; `vertebrae_pp` numbers them with the `total` vertebrae |
+| `vertebrae_pp_refined` | CT | 24 | 468 MB | `vertebrae_pp` grown by 2 mm and cut to the bodies `vertebrae_body` finds: sharper borders, both models' time |
 | `vertebrae_mr`, `liver_segments_mr`, `liver_lesions_mr` | MR | 25, 8, 1 | 231-358 MB | |
 | `brain_aneurysm` | MR (TOF) | 1 | 1.17 GB | five folds; **CC BY-NC 4.0, non-commercial** |
 | `lungmask_r231`, `lungmask_lobes`, `lungmask_r231covid` | CT | 2, 5, 2 | 124 MB each | robust to dense pathology and low dose |
@@ -68,6 +70,7 @@ for the model folder given.
 | `btcv_abdomen`, `kits19`, `segthor` | CT | 13, 2, 4 | ≈250 MB each | nnU-Net v1: BTCV abdominal organs, KiTS19 kidney + tumour, SegTHOR oesophagus, heart, trachea, aorta; **CC BY-NC 4.0** |
 | `heartchambers_highres` | CT | 7 | ≈235 MB | licensed: myocardium, atria, ventricles, aorta, pulmonary artery at 1.5 mm, cropped to the heart and cleared outside heart, aorta and IVC (dilated 10 mm), as upstream |
 | `coronary_arteries`, `aortic_sinuses` | CT | 1, 4 | ≈235 MB each | licensed, 0.7 mm, cropped to the heart |
+| `coronary_arteries_LEGACY` | CT | 1 | ≈235 MB | licensed: the coronary model before TotalSegmentator 2.13 |
 | `aorta_annulus`, `aortic_dissection`, `pulmonary_artery_landmarks` | CT | 2, 2, 7 | ≈1.2 GB each | licensed, five folds |
 | `renal_arteries`, `tissue_types`, `tissue_4_types`, `appendicular_bones`, `thigh_shoulder_muscles`, `face` | CT | 1-18 | ≈235 MB each | licensed |
 | `brain_structures` | CT | 16 | ≈235 MB | licensed, cropped to the brain |
@@ -121,6 +124,12 @@ module's **Workspace A / B** row; the sections share one layout, see
 * **Run on** - shown only when the displayed series is a phase of a 4D
   group: *the displayed series*, or *every phase of <group> (n)*; see
   below.
+* **TotalSegmentator options** - the options of its command line that
+  apply to the model chosen ([below](#totalsegmentators-options-and-tools)):
+  *Only these structures* (a `total` model: `--roi_subset`, names typed,
+  checked as typed), *Robust crop (3 mm model)*, *Run on the body's region
+  only*, *Remove pieces up to … mm³*, and for the CT body models *Add the
+  body and skin masks*.
 * **Options ▸ Compute** - *Auto* (GPU when available, else CPU), *GPU*, or
   *CPU*. **Options ▸ Model folder** - the root every engine downloads into
   (`%LOCALAPPDATA%\RustDICOMStation\models` on Windows,
@@ -136,8 +145,12 @@ and between inference tiles), mirrored in the sidebar. When the run lands,
 the module is switched on, the panel opened, and the section unfolds on its
 **Results** fold, at its end: the facts of the run and any notes from it (a
 crop model that found nothing, a modality mismatch), every structure found
-as a tick list with its volume (*All* / *None*), and what the checked ones
-become. While the fold waits, the ticked classes are drawn over the views of
+as a tick list with its volume and the mean value inside it (`*` where it
+reaches within three voxels of the image's edge and may be cut off;
+*All* / *None*), and what the checked ones become. A **Statistics** row
+saves TotalSegmentator's `statistics.json` of the run (mean or median, the
+edge structures included or not, the extra figures) for a run on one
+series. While the fold waits, the ticked classes are drawn over the views of
 the workspace the run was on, in their colours (for a run over a 4D group,
 the phase on screen), so what *Add* will keep is seen before it is kept;
 ticking and unticking redraws them at once, and nothing is in the study
@@ -569,6 +582,29 @@ Every port is checked against its reference implementation:
   structures both find, v3 big and small at 0.92: two trainings, not a port.
 * **Task models and the crop cascade** - against TotalSegmentator 2.18 on
   the same CT (Python run with the same weights): see the table below.
+* **TotalSegmentator's options and tools** - their pieces are held to
+  upstream's own functions, run verbatim out of its sources on small grids
+  (`tests/data/totalseg-ops.json`): `remove_small_blobs_multilabel`,
+  `refine_vertebrae_pp_with_body_mask` (an anisotropic grid, where the
+  ellipsoid is uneven), `extract_skin` and `get_basic_statistics` in six
+  variants agree voxel for voxel and number for number, and fold 0 of each
+  modality classifier set, read from TotalSegmentator's own files, gives the
+  margins an independent evaluation of the same files gives. On the bundled
+  phase-0 CT (RTX 4070): upstream's refinement applied in Python to this
+  engine's `vertebrae_pp` and `vertebrae_body` labels reproduces its
+  `vertebrae_pp_refined` with no voxel different, and only in the LAS
+  orientation (every other flip of the axes differs by 6 000 to 12 000
+  voxels). The ROI subset `liver, spleen, heart` at 1.5 mm ran in 12.5 s
+  against 65.6 s for the organs and cardiac sub-models on the whole scan,
+  at Dice 0.994, 0.988 and 0.985 against that run; at 3 mm in 3.0 s against
+  5.5 s, the heart at 0.947 - it reaches the top of the box the 6 mm model
+  gives it plus 20 mm, and the slices there differ (0.98 well inside the
+  box, 0.58 in the last six), the edge effect upstream's robust crop
+  addresses. The body crop at 3 mm leaves the organs' centroids within half
+  a voxel of a whole-scan run. `--remove_small_blobs` (200 mm³) cleared 334
+  voxels of the 3 mm `total` result; the body model's derived `body` is its
+  two classes' union to the voxel. The modality of the CT: CT, all five
+  classifiers, in 1.3 s with the download.
 * **lungmask** - R231, LTRCLobes and their `LTRCLobes_R231` fusion on the
   same CT, against lungmask 0.2.21 in Python: **every voxel identical**
   (34.9 million, all three).
@@ -639,6 +675,120 @@ RDS_AUTOSEG_MODELS=path/to/models/totalsegmentator \
   cargo test --release --test autoseg -- --ignored
 ```
 
+## TotalSegmentator's options and tools
+
+What TotalSegmentator 2.18's command line and its helper commands offer
+beyond the model itself, and where this port has each. The engine side is
+`autoseg::task::TaskOptions` (the run), `autoseg::stats` (statistics),
+`autoseg::modality` (the modality classifiers) and `autoseg::post` (the
+label rules); the front ends share `workflow::totalseg`.
+
+| TotalSegmentator | Here |
+|---|---|
+| `--roi_subset a b ...` | viewer *Only these structures*; `seg_cli --roi-subset a,b`; MCP `segment_organs` `roi_subset`; workflow *Find the organs' region first* |
+| `--roi_subset_robust`, `--robust_crop` | *Robust crop (3 mm model)*; `--roi-subset-robust`, `--robust-crop`; `robust_crop` |
+| `--body_seg` | *Run on the body's region only*; `--body-seg`; `body_seg` |
+| `--remove_small_blobs [mm3]` | *Remove pieces up to*; `--remove-small-blobs [MM3]`; `remove_small_blobs_mm3` |
+| `body.nii.gz`, `skin.nii.gz` (`--no_derived_masks`) | the CT body models' classes 3 and 4; `--no-derived-masks`; `derived_masks` |
+| `--statistics`, `--stats_aggregation`, `--stats_include_incomplete`, `--statistics_extra` | Results fold *Statistics*; `--statistics FILE` ...; MCP `statistics` |
+| `totalseg_get_modality [-n]` | *Image information ▸ Modality by the image*; `seg_cli --modality [--normalized]`; MCP `estimate_modality` |
+| `totalseg_info`, `--list-tasks`, `--list-classes`; MCP `get_class_options` | `seg_cli --list`, `--classes KEY`, `--find NAME`; MCP `list_models`, `model_classes` |
+| `--report` | `seg_cli --report FILE` |
+| tasks `vertebrae_pp_refined`, `lung_vessels_LEGACY`, `coronary_arteries_LEGACY` | model keys of the same names |
+| `--fast`, `--fastest`, `--model_size small`, `--device`, `-l`, `--higher_order_resampling` | the model keys, *Compute*, the model manager's licence number, the exact export |
+
+**The ROI subset** (`--roi_subset`, the `total` models only, CT and MR, v2
+and v3): the structures are named by the model's class names or their
+TG-263 names, and a name that is neither is refused before anything is
+downloaded, with the closest class (`'livr' (did you mean 'liver'?)`, as
+upstream's `difflib` suggestion). A coarse model runs first on the whole
+scan - the 6 mm `total` of the task's generation, the 3 mm one with a robust
+crop, the 3 mm MR model for MR always - the scan is cut to the bounding box
+of the structures there, widened by 20 mm, and the model runs on that box;
+of the five 1.5 mm sub-models only those that predict one of the
+structures run (liver and heart: organs and cardiac), and every other
+label is cleared. On the bundled CT, `liver, spleen, heart` at 1.5 mm runs
+two sub-models on a fifth of the scan (see *Validation* below). As
+upstream, the crop applies at 3 and 6 mm too, and the borders near the box
+can differ slightly from a run on the whole scan.
+
+**The crops.** `--robust_crop` swaps the 6 mm crop model of every task
+cropped by it (and of a ROI subset) for the 3 mm one; a task cropped by
+another task (`teeth`) or by the body model keeps its own. `--body_seg`
+runs a CT task with no crop of its own (the `total` models, the body-free
+tasks) on the box of the body the 6 mm body model finds, widened by 3 mm;
+it is ignored for MR, as upstream ignores it.
+
+**Small pieces** (`--remove_small_blobs`): every six-connected piece of
+any class with at most `mm3 / voxel volume` voxels goes (200 mm³ when no
+volume is given), after the task's own rules and on the same grid - the
+scan's after the exact export, the model's with `--export nearest`, as
+2.18 does it; for the other families on the scan's grid.
+
+**Derived masks.** The CT body models (`body`, `body_fast`) add upstream's
+`body` (trunk and extremities together) and `skin` (`extract_skin`: the body
+grown by one voxel, less that eroded three times, between -200 and 250 HU,
+pieces of five voxels or fewer removed). They overlap the label map's two
+classes, so they ride beside it (`AutosegResult::extra`) and land like any
+structure.
+
+**`vertebrae_pp_refined`** runs `vertebrae_pp` and `vertebrae_body`, grows
+each vertebra by 2 mm into the background through upstream's ellipsoid and
+cuts it to the vertebral bodies (`refine_vertebrae_pp_with_body_mask`). That
+ellipsoid is not symmetric when 2 mm is not a whole number of voxels
+(`np.ogrid[-r:r+1]`), so the result depends on the direction of the axes;
+it runs in the LAS orientation `dicom2nifti` gives TotalSegmentator's NIfTI
+of a DICOM series, as 2.18 does.
+
+**Statistics** (`autoseg/stats.rs`, `get_basic_statistics`): for every class
+of the task (or of its ROI subset), in its order, the volume in mm³ (voxels
+times the product of the spacings in `float32`, a NIfTI header's) and the
+mean value inside (or the median), to five decimals; a class within three
+voxels of any face of the image gets zeros as possibly incomplete unless
+the edge ones are asked for; the extra figures are the voxel count, the
+standard deviation, minimum and maximum, the centroid and the inclusive
+bounding box. Two documented differences: they are computed on the scan's
+own grid whatever the model's resolution (2.18 computes them on the 3 mm
+grid for `--fast`; its streaming release on the input's grid, as here), and
+the centroid and box are indices of the series' own grid `[i, j, k]`
+(column, row, slice), not of TotalSegmentator's reoriented NIfTI.
+
+**Modality by the image** (`autoseg/modality.rs`, `totalseg_get_modality`):
+five XGBoost classifiers, one per fold, vote CT or MR on the image's mean,
+standard deviation, minimum and maximum; with *by the structures* (`-n`,
+for rescaled images) on the medians of the image scaled to 0..1 inside 16
+structures the 3 mm MR model finds (taken on the scan's grid here, on the
+3 mm grid upstream). The classifiers are TotalSegmentator's own files
+(Apache-2.0, XGBoost UBJSON read by `nn/ubjson.rs`, under 1 MB), downloaded
+once from its repository at a fixed commit into
+`totalsegmentator/modality_classifiers/`. The answer comes with the share of
+folds that give it and whether the header's Modality agrees.
+
+**Not ported**, and why:
+
+* the reports (`totalseg_spine_report`, `totalseg_aorta_report`,
+  `totalseg_pulmonary_report`) and `totalseg_evans_index`: measurement
+  pipelines of their own (vertebral heights and fracture grading;
+  centrelines, diameters and curved planar reformations; an ANTs
+  registration to a brain atlas), the aorta report on licensed models - each
+  a project of its own, left for a decision;
+* `totalseg_get_body_stats`: its CNN is served by the licence server only
+  (and needs a licence); FennecLens's open estimates of age, sex, weight and
+  height are in the same module ([body-estimates.md](body-estimates.md));
+* `totalseg_get_phase` (contrast phase): marked legacy upstream in favour
+  of the body statistics; its regressors are pickled XGBoost models;
+* `--radiomics`: PyRadiomics' shape and first-order features after its own
+  B-spline resampling to 3 mm; matching it is a project of its own;
+* `--preview`, `--save_lowres`, `--save_probabilities`, `--force_split`,
+  `--nr_thr_*`, `--v1_order`, `--crop_path`, NIfTI output and the usage
+  statistics: tied to upstream's Python pipeline and files, or to memory
+  limits the streamed accumulator does not have; the viewer shows the
+  result live, on the scan's grid;
+* the models of the unreleased `totalseg_v3` branch (the single 117-class
+  `total`, new `total_mr`, body and tissue models, open `renal_arteries` /
+  `aortic_dissection`), whose weights are public on the `v3.0.0-weights`
+  release but whose tasks are not in a release yet.
+
 ## Command-line tools
 
 ```
@@ -649,6 +799,17 @@ cargo run --release --example seg_cli -- --list [--models ROOT]
 cargo run --release --example seg_cli -- <dicom_dir> <out_prefix> \
     [--model KEY] [--models ROOT] [--device auto|gpu|cpu] [--parts organs,cardiac,...]
     [--export exact|nearest]
+    [--roi-subset a,b,...] [--roi-subset-robust a,b,...] [--robust-crop] [--body-seg]
+    [--remove-small-blobs [MM3]] [--no-derived-masks]
+    [--statistics FILE] [--stats-aggregation mean|median] [--stats-include-incomplete]
+    [--statistics-extra] [--report FILE]
+
+# a model's classes (label, name, TG-263 name, sub-model); the models that segment a structure
+cargo run --release --example seg_cli -- --classes total
+cargo run --release --example seg_cli -- --find liver,Kidney_L
+
+# CT or MR, by the image (TotalSegmentator's totalseg_get_modality)
+cargo run --release --example seg_cli -- --modality <dicom_dir> [--normalized]
 
 # dump one preprocessed patch + its logits (for numerical comparison)
 cargo run --release --example autoseg_probe -- <dicom_dir> <models_dir> \
@@ -669,8 +830,11 @@ labels. The table under [Run times](#run-times) was measured that way.
 `autoseg_cli` is the older name of `seg_cli` and takes the same arguments
 (and the older `--variant fast3|highres|...` names). The MCP server's
 `segment_organs` takes `model` (any key above, default `total_fast`) and
-`list_models` returns the table ([mcp.md](mcp.md)); the workflow node *Auto
-segmentation* has a `model` parameter ([workflows.md](workflows.md)).
+TotalSegmentator's options, `list_models` returns the table,
+`model_classes` the class tables and the models of a structure, and
+`estimate_modality` the modality by the image ([mcp.md](mcp.md)); the
+workflow node *Auto segmentation* has a `model` parameter and the options
+([workflows.md](workflows.md)).
 
 ## TG-263 names
 

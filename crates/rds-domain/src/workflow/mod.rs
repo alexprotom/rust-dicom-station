@@ -25,6 +25,7 @@ pub mod posture;
 pub mod posture_mr;
 pub mod select;
 pub mod session;
+pub mod totalseg;
 
 use crate::fourd::{FourDGroup, Role};
 use crate::loader::SeriesInfo;

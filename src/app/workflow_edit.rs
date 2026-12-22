@@ -2108,6 +2108,63 @@ fn params_ui(ui: &mut egui::Ui, id: u32, op: &mut Op, actions: &mut Vec<EdAction
                     ui.weak("None listed: every organ found is kept.");
                 }
             });
+            // TotalSegmentator's own options, where the model takes them.
+            if let Some(m) = p.auto_model() {
+                if m.takes_roi_subset() {
+                    f.row("", |ui| {
+                        ui.checkbox(
+                            &mut p.roi_crop,
+                            "Find the organs' region first, run only there",
+                        )
+                        .on_hover_text(
+                            "TotalSegmentator's --roi_subset: a coarse model finds the organs \
+                                 listed, the scan is cut to their region (plus 20 mm) and only \
+                                 the sub-models that predict them run. Faster; borders can differ \
+                                 slightly from a run on the whole scan.",
+                        );
+                    });
+                }
+                if m.takes_robust_crop() {
+                    f.row("", |ui| {
+                        ui.checkbox(&mut p.robust_crop, "Robust crop (3 mm model)")
+                            .on_hover_text(
+                                "--robust_crop: the region is found by the 3 mm model instead of \
+                                 the 6 mm one - slower, fewer structures cut off at its edge.",
+                            );
+                    });
+                }
+                if m.takes_body_seg() {
+                    f.row("", |ui| {
+                        ui.checkbox(&mut p.body_seg, "Run on the body's region only")
+                            .on_hover_text(
+                                "--body_seg: the 6 mm body model finds the patient and the \
+                                 model runs on that box only (plus 3 mm).",
+                            );
+                    });
+                }
+            }
+            f.row("", |ui| {
+                let mut on = p.remove_small_blobs_mm3.is_some();
+                if ui
+                    .checkbox(&mut on, "Remove pieces up to")
+                    .on_hover_text(
+                        "--remove_small_blobs: every piece of an organ no larger than this is \
+                         removed.",
+                    )
+                    .changed()
+                {
+                    p.remove_small_blobs_mm3 = on.then_some(200.0);
+                }
+                if let Some(v) = &mut p.remove_small_blobs_mm3 {
+                    ui.add(
+                        egui::DragValue::new(v)
+                            .range(0.0..=1_000_000.0)
+                            .speed(10.0)
+                            .suffix(" mm³"),
+                    )
+                    .tip("Largest piece removed. TotalSegmentator's default is 200 mm³.");
+                }
+            });
             output_rows(f, id, &mut p.output, &mut p.set, &mut p.set_label);
             names_row(f, id, &mut p.names);
             f.row("", |ui| {

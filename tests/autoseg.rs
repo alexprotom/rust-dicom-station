@@ -337,6 +337,7 @@ fn real_model_on_test_data() {
             device: autoseg::DevicePref::Cpu,
             parts: None,
             export: Default::default(),
+            task: Default::default(),
         },
         &models_dir,
         &progress,

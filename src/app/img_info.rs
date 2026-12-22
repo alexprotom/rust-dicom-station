@@ -9,7 +9,11 @@
 //! Its *Body estimates* fold asks the image what the header may not say: the
 //! age, sex, weight and height of the adult in a CT, estimated by FennecLens
 //! ([`crate::workflow::body`]), each beside the header's own value and with
-//! the estimator's "unknown" and its reason.
+//! the estimator's "unknown" and its reason. Its *Modality by the image*
+//! fold asks whether the values look like a CT's or an MR's
+//! (TotalSegmentator's `totalseg_get_modality`,
+//! [`crate::workflow::totalseg::estimate_modality`]), beside what the
+//! header says.
 
 use super::seg_engines::{device_row, licence_line, models_dir_row, progress_row, weights_licence};
 use super::*;
@@ -36,6 +40,18 @@ pub(super) struct InfoState {
     pub(super) body_job: Option<Job<(usize, anyhow::Result<BodyDone>)>>,
     body_device: DevicePref,
     pub(super) body: [Option<BodyDone>; MAX_WORKSPACES],
+    /// The modality estimate's run, and the last answer of each workspace.
+    pub(super) modality_job: Option<Job<(usize, anyhow::Result<ModalityDone>)>>,
+    pub(super) modality: [Option<ModalityDone>; MAX_WORKSPACES],
+    /// By the structures (`totalseg_get_modality -n`) rather than the values.
+    modality_by_structures: bool,
+}
+
+/// A finished modality estimate, with the series and volume it was of.
+pub(super) struct ModalityDone {
+    uid: String,
+    vol: usize,
+    est: crate::autoseg::modality::ModalityEstimate,
 }
 
 /// A finished body estimate, with what it was made of: the series and the
@@ -201,6 +217,10 @@ impl ViewerApp {
             .id_salt("img_info_body")
             .default_open(false)
             .show(ui, |ui| self.body_estimates_ui(ui, slot));
+        egui::CollapsingHeader::new("Modality by the image (TotalSegmentator)")
+            .id_salt("img_info_modality")
+            .default_open(false)
+            .show(ui, |ui| self.modality_ui(ui, slot));
 
         if both && self.info.compare {
             let other = self
@@ -390,6 +410,104 @@ impl ViewerApp {
         jobs::cancel_if(cancel, &self.info.body_job);
         if run {
             self.start_body_estimate(slot);
+        }
+    }
+}
+
+impl ViewerApp {
+    /// Start the modality estimate of `slot`'s displayed series.
+    fn start_modality_estimate(&mut self, slot: usize) {
+        if self.info.modality_job.is_some() {
+            return;
+        }
+        let Some(uid) = self.slots[slot].displayed_uid().map(str::to_string) else {
+            return;
+        };
+        let Some(study) = self.slots[slot].study.as_ref() else {
+            return;
+        };
+        let volume = study.volume.clone();
+        let vol = Arc::as_ptr(&volume) as usize;
+        let root = self.models_root();
+        let device = self.info.body_device;
+        let method = if self.info.modality_by_structures {
+            crate::autoseg::modality::Method::Structures
+        } else {
+            crate::autoseg::modality::Method::Values
+        };
+        let progress = Arc::new(Progress::default());
+        progress.set("Preparing");
+        self.info.modality_job = Some(Job::spawn(progress, move |p| {
+            let r = crate::workflow::totalseg::estimate_modality(&volume, method, device, &root, p)
+                .map(|est| ModalityDone { uid, vol, est });
+            (slot, r)
+        }));
+    }
+
+    /// The *Modality by the image* fold, for workspace `slot`.
+    fn modality_ui(&mut self, ui: &mut egui::Ui, slot: usize) {
+        ui.label(
+            egui::RichText::new(
+                "Whether the image's values look like a CT's or an MR's, by \
+                 TotalSegmentator's five classifiers: a check of the header's Modality, or of a \
+                 series whose header says nothing.",
+            )
+            .small(),
+        );
+        let uid = self.slots[slot].displayed_uid().map(str::to_string);
+        let vol = self.slots[slot]
+            .study
+            .as_ref()
+            .map(|s| Arc::as_ptr(&s.volume) as usize);
+        let header = self.slot_modality(slot);
+        match &self.info.modality[slot] {
+            Some(d) if Some(&d.uid) == uid.as_ref() && Some(d.vol) == vol => {
+                let line = crate::workflow::totalseg::modality_line(&d.est, &header);
+                if header.trim().is_empty() || header.trim().eq_ignore_ascii_case(d.est.dicom()) {
+                    ui.label(line);
+                } else {
+                    ui.colored_label(theme::warn_color(ui.visuals()), format!("⚠ {line}"));
+                }
+            }
+            Some(_) => {
+                ui.weak("The last answer was of another series: ask again for this one");
+            }
+            None => {}
+        }
+        ui.checkbox(&mut self.info.modality_by_structures, "By the structures")
+            .on_hover_text(
+                "For an image whose values were rescaled: the MR total model segments it and the \
+                 classifiers read normalised values inside 16 structures (slower; 126 MB of \
+                 weights).",
+            );
+        let root = self.models_root();
+        let method = if self.info.modality_by_structures {
+            crate::autoseg::modality::Method::Structures
+        } else {
+            crate::autoseg::modality::Method::Values
+        };
+        let bytes = crate::workflow::totalseg::modality_download_needed(&root, method);
+        if bytes > 0 {
+            ui.weak(format!(
+                "{} to download once (TotalSegmentator, Apache-2.0)",
+                models::human_bytes(bytes)
+            ));
+        }
+        let mut run = false;
+        let mut cancel = false;
+        match &self.info.modality_job {
+            Some(job) => cancel = progress_row(ui, &job.progress),
+            None => {
+                run = tip_button(
+                    ui,
+                    "▶ Ask the image",
+                    "Estimate the modality from the image values",
+                );
+            }
+        }
+        jobs::cancel_if(cancel, &self.info.modality_job);
+        if run {
+            self.start_modality_estimate(slot);
         }
     }
 }

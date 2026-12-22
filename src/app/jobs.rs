@@ -658,10 +658,18 @@ impl ViewerApp {
         let displayed = PhaseInfo::displayed(study);
         let root = self.models_root();
         let (slot, model) = (d.slot, d.model);
+        let task = match d.ts.task_options(&d.model) {
+            Ok(t) => t,
+            Err(e) => {
+                self.error = Some(format!("{e:#}"));
+                return;
+            }
+        };
         let opts = zoo::RunOptions {
             device: d.device,
             parts: (!d.parts.is_empty()).then(|| d.parts.clone()),
             export: Default::default(),
+            task,
         };
         let phases = if d.output.phases {
             match self.phase_inputs(slot) {
@@ -679,7 +687,21 @@ impl ViewerApp {
         progress.set("Starting auto-segmentation");
         self.autoseg_slot = slot;
         self.autoseg_job = Some(Job::spawn(progress, move |p| {
-            let run = |vol: &Volume, p: &Progress| model.run(vol, &opts, &root, p);
+            // The mean value inside each structure comes with the run: the
+            // results list shows it beside the volume.
+            let run = |vol: &Volume, p: &Progress| {
+                let mut r = model.run(vol, &opts, &root, p)?;
+                r.statistics = autoseg::stats::of_result(
+                    &r,
+                    vol,
+                    &[],
+                    &autoseg::stats::StatsOptions {
+                        exclude_at_border: false,
+                        ..Default::default()
+                    },
+                );
+                Ok(r)
+            };
             let out = match phases {
                 Some((group, inputs)) => run_on_phases(&group, inputs, p, run),
                 None => run(&volume, p).map(|r| vec![(displayed, r)]),
@@ -766,6 +788,7 @@ impl ViewerApp {
             selected,
             output,
             tg263,
+            stats: Default::default(),
         });
         // The structures are picked in the section's *Results* fold, which
         // is unfolded on the run's workspace.
@@ -1007,6 +1030,14 @@ impl ViewerApp {
             &mut self.error,
         ) {
             self.info.body[slot] = Some(done);
+        }
+        if let Some((slot, done)) = poll_tool_job(
+            &mut self.info.modality_job,
+            ctx,
+            "Modality estimate",
+            &mut self.error,
+        ) {
+            self.info.modality[slot] = Some(done);
         }
         if let Some((slot, done)) = poll_tool_job(
             &mut self.synth_job,

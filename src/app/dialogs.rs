@@ -26,6 +26,7 @@ impl ViewerApp {
                         set: self.default_set_target(slot),
                         ..ToolOutput::default()
                     },
+                    ts: TsChoices::default(),
                 });
             }
         }
@@ -199,7 +200,13 @@ impl ViewerApp {
                 (Res::Preview6, "6 mm - preview", "Coarse, very fast"),
             ] {
                 let variant = join_variant(gen, r, small);
-                let need = zoo::AutoModel::Nn(variant.task()).download_needed(None, &root);
+                let need = zoo::AutoModel::Nn(variant.task()).download_needed_with(
+                    None,
+                    &d.ts
+                        .task_options(&zoo::AutoModel::Nn(variant.task()))
+                        .unwrap_or_default(),
+                    &root,
+                );
                 if ui
                     .add_enabled(
                         idle,
@@ -225,7 +232,11 @@ impl ViewerApp {
             d.model = zoo::AutoModel::Nn(d.total.task());
         } else {
             ui.weak(d.model.detail());
-            let need = d.model.download_needed(Some(&d.parts), &root);
+            let need = d.model.download_needed_with(
+                Some(&d.parts),
+                &d.ts.task_options(&d.model).unwrap_or_default(),
+                &root,
+            );
             ui.weak(format!(
                 "{} · {} · {}",
                 d.model.family().label(),
@@ -273,6 +284,11 @@ impl ViewerApp {
         // organs; how far the run reaches has to be known now.
         scope_row(ui, &mut d.output.phases, group.as_ref());
         ui.separator();
+        let ts_ok = egui::CollapsingHeader::new("TotalSegmentator options")
+            .id_salt("autoseg_ts_options")
+            .show(ui, |ui| ts_rows(ui, &mut d.ts, &d.model, idle))
+            .body_returned
+            .unwrap_or_else(|| d.ts.task_options(&d.model).is_ok());
         ui.collapsing("Options", |ui| {
             device_row(ui, &mut d.device);
             browse = models_root_row(ui, &mut self.models_dir);
@@ -293,7 +309,7 @@ impl ViewerApp {
             Some(job) => cancel = progress_row(ui, &job.progress),
             None => {
                 ui.horizontal_wrapped(|ui| {
-                    let can_run = d.parts.is_empty() || d.parts.iter().any(|p| *p);
+                    let can_run = (d.parts.is_empty() || d.parts.iter().any(|p| *p)) && ts_ok;
                     if enabled_tip_button(
                         ui,
                         can_run,
@@ -352,6 +368,13 @@ impl ViewerApp {
         let sets = self.structure_set_labels(slot);
         // One *Add* at a time: the previous result is still being filed.
         let adding = self.autoseg_apply_job.is_some();
+        // The unit in the column's head, so the cells stay narrow.
+        let mean_head = if self.slot_modality(slot).trim().eq_ignore_ascii_case("CT") {
+            "Mean, HU"
+        } else {
+            "Mean"
+        };
+        let mut save_stats = false;
         let Some(p) = &mut self.autoseg_pending else {
             return;
         };
@@ -412,7 +435,7 @@ impl ViewerApp {
                 // large and the suspiciously small are found by
                 // scanning rather than by reading.
                 egui::Grid::new("autoseg_organs")
-                    .num_columns(4)
+                    .num_columns(5)
                     .striped(true)
                     .spacing([8.0, 2.0])
                     .show(ui, |ui| {
@@ -427,6 +450,7 @@ impl ViewerApp {
                                 "Volume"
                             },
                         );
+                        run_report::head(ui, mean_head);
                         ui.end_row();
                         for (organ, sel) in p.organs.iter().zip(p.selected.iter_mut()) {
                             ui.checkbox(sel, "")
@@ -448,11 +472,86 @@ impl ViewerApp {
                                 }
                             }
                             ui.monospace(format!("{:.2} cm³", organ.cm3));
+                            // The mean value inside, over the phases that
+                            // have the structure; marked where it reaches
+                            // the image's edge.
+                            let (mut sum, mut n, mut edge) = (0.0, 0usize, false);
+                            for (_, r) in &p.phases {
+                                if let Some(s) = r
+                                    .statistics
+                                    .iter()
+                                    .find(|s| s.name == organ.name && s.volume > 0.0)
+                                {
+                                    sum += s.intensity;
+                                    n += 1;
+                                    edge |= s.touches_border;
+                                }
+                            }
+                            if n == 0 {
+                                ui.weak("-");
+                            } else {
+                                let text = format!(
+                                    "{:.0}{}",
+                                    sum / n as f64,
+                                    if edge { " *" } else { "" }
+                                );
+                                let l = ui.monospace(text);
+                                if edge {
+                                    l.on_hover_text(
+                                        "Reaches within three voxels of the image's edge: \
+                                         possibly cut off. TotalSegmentator's statistics give \
+                                         such a structure zeros unless asked to include it.",
+                                    );
+                                }
+                            }
                             ui.end_row();
                         }
                     });
             });
         ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Statistics:");
+            egui::ComboBox::from_id_salt("autoseg_stats_agg")
+                .selected_text(p.stats.aggregation.key())
+                .width(70.0)
+                .show_ui(ui, |ui| {
+                    for a in [
+                        autoseg::stats::Aggregation::Mean,
+                        autoseg::stats::Aggregation::Median,
+                    ] {
+                        ui.selectable_value(&mut p.stats.aggregation, a, a.key());
+                    }
+                })
+                .response
+                .tip("The value given per structure: TotalSegmentator's --stats_aggregation.");
+            let mut incomplete = !p.stats.exclude_at_border;
+            if ui
+                .checkbox(&mut incomplete, "edge structures too")
+                .on_hover_text(
+                    "--stats_include_incomplete: figures for structures that reach the \
+                     image's edge, which otherwise get zeros",
+                )
+                .changed()
+            {
+                p.stats.exclude_at_border = !incomplete;
+            }
+            ui.checkbox(&mut p.stats.extra, "extra figures")
+                .on_hover_text(
+                    "--statistics_extra: voxel count, standard deviation, minimum, maximum, \
+                 centroid and bounding box (voxel indices of the series)",
+                );
+            if ui
+                .add_enabled(n_phases == 1, egui::Button::new("💾 Save statistics.json"))
+                .on_hover_text(
+                    "Every structure of the model, its volume (mm³) and value, as \
+                     TotalSegmentator's statistics.json",
+                )
+                .on_disabled_hover_text("For a run on one series")
+                .clicked()
+            {
+                save_stats = true;
+            }
+        });
         ui.checkbox(&mut p.tg263, "Name structures by AAPM TG-263")
             .on_hover_text("Use standard names (Kidney_L, Lung_RUL, ...)");
         output_rows(
@@ -482,6 +581,9 @@ impl ViewerApp {
         });
         if let Some(p) = &self.autoseg_pending {
             self.autoseg_pending_tg263 = p.tg263;
+        }
+        if save_stats {
+            self.save_autoseg_statistics();
         }
         if apply_clicked && !close_clicked {
             self.apply_autoseg_selection();
@@ -907,6 +1009,190 @@ impl ViewerApp {
 }
 
 /// What a model still costs to download, as the section shows it.
+/// TotalSegmentator's own options as the section offers them.
+#[derive(Clone, Debug)]
+pub(super) struct TsChoices {
+    /// `--roi_subset` on, and its structures as typed (class or TG-263
+    /// names, separated by commas or spaces).
+    pub roi_on: bool,
+    pub roi_text: String,
+    pub robust_crop: bool,
+    pub body_seg: bool,
+    /// `--remove_small_blobs`, and its volume.
+    pub blobs_on: bool,
+    pub blobs_mm3: f64,
+    /// The body tasks' derived `body` and `skin`.
+    pub derived: bool,
+}
+
+impl Default for TsChoices {
+    fn default() -> Self {
+        TsChoices {
+            roi_on: false,
+            roi_text: String::new(),
+            robust_crop: false,
+            body_seg: false,
+            blobs_on: false,
+            blobs_mm3: 200.0,
+            derived: true,
+        }
+    }
+}
+
+impl TsChoices {
+    /// The structures typed, one name each.
+    fn roi_names(&self) -> Vec<String> {
+        self.roi_text
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    /// The run options for `model`; an error for a ROI subset that names
+    /// nothing or something `model` does not segment.
+    pub fn task_options(&self, model: &zoo::AutoModel) -> anyhow::Result<autoseg::TaskOptions> {
+        let roi_subset = if self.roi_on && model.takes_roi_subset() {
+            let names = self.roi_names();
+            if names.is_empty() {
+                anyhow::bail!("name the structures to segment");
+            }
+            workflow::totalseg::resolve_classes(model, &names)?
+        } else {
+            Vec::new()
+        };
+        Ok(autoseg::TaskOptions {
+            roi_subset,
+            robust_crop: self.robust_crop && model.takes_robust_crop(),
+            body_seg: self.body_seg && model.takes_body_seg(),
+            remove_small_blobs_mm3: self.blobs_on.then_some(self.blobs_mm3.max(0.0)),
+            no_derived_masks: !self.derived,
+        })
+    }
+}
+
+/// The rows of TotalSegmentator's options that apply to `model`; true when
+/// they make a run.
+fn ts_rows(ui: &mut egui::Ui, ts: &mut TsChoices, model: &zoo::AutoModel, idle: bool) -> bool {
+    ui.add_enabled_ui(idle, |ui| {
+        if model.takes_roi_subset() {
+            ui.checkbox(&mut ts.roi_on, "Only these structures")
+                .on_hover_text(
+                    "TotalSegmentator's --roi_subset: a coarse model finds them first, the scan \
+                     is cut to their region (plus 20 mm) and only the sub-models that predict \
+                     them run. Much faster at 1.5 mm; borders can differ slightly from a run on \
+                     the whole scan.",
+                );
+            if ts.roi_on {
+                ui.add(
+                    egui::TextEdit::singleline(&mut ts.roi_text)
+                        .hint_text("liver, spleen, Kidney_L")
+                        .desired_width(f32::INFINITY),
+                )
+                .tip("Class names of the model or their TG-263 names, separated by commas.");
+            }
+        }
+        if model.takes_robust_crop() {
+            ui.checkbox(&mut ts.robust_crop, "Robust crop (3 mm model)")
+                .on_hover_text(
+                    "--robust_crop: the region a crop is cut to is found by the 3 mm model \
+                     instead of the 6 mm one: slower, fewer structures cut off at its edge.",
+                );
+        }
+        if model.takes_body_seg() {
+            ui.checkbox(&mut ts.body_seg, "Run on the body's region only")
+                .on_hover_text(
+                    "--body_seg: the 6 mm body model finds the patient and the model runs on \
+                     that box only (plus 3 mm); faster for a scan with much air around.",
+                );
+        }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut ts.blobs_on, "Remove pieces up to")
+                .on_hover_text(
+                    "--remove_small_blobs: every piece of a structure no larger than this is \
+                     removed.",
+                );
+            ui.add_enabled(
+                ts.blobs_on,
+                egui::DragValue::new(&mut ts.blobs_mm3)
+                    .range(0.0..=1_000_000.0)
+                    .speed(10.0)
+                    .suffix(" mm³"),
+            )
+            .tip("Largest piece removed. TotalSegmentator's default is 200 mm³.");
+        });
+        if matches!(model, zoo::AutoModel::Nn(t) if t.post == autoseg::task::Post::Body) {
+            ui.checkbox(&mut ts.derived, "Add the body and skin masks")
+                .on_hover_text(
+                    "TotalSegmentator's derived masks of the body task: body (trunk and \
+                     extremities together) and skin (a shell three voxels deep, -200 to 250 HU).",
+                );
+        }
+    });
+    match ts.task_options(model) {
+        Ok(t) => {
+            if !t.roi_subset.is_empty() {
+                ui.weak(format!(
+                    "{} structure(s): {}",
+                    t.roi_subset.len(),
+                    t.roi_subset.join(", ")
+                ));
+            }
+            true
+        }
+        Err(e) => {
+            ui.colored_label(warn_color(ui.visuals()), format!("⚠ {e}"));
+            false
+        }
+    }
+}
+
+/// The file filter of `statistics.json`.
+const JSON_FILES: pick::Filter = pick::Filter {
+    name: "JSON",
+    exts: &["json"],
+};
+
+impl ViewerApp {
+    /// *Save statistics.json* of the waiting result: upstream's statistics
+    /// of every class of the model (or of its ROI subset) on the series it
+    /// ran on, which must still be on screen.
+    fn save_autoseg_statistics(&mut self) {
+        let Some(p) = &self.autoseg_pending else {
+            return;
+        };
+        let Some((info, result)) = p.phases.first() else {
+            return;
+        };
+        if !self.slot_still_shows_image(p.slot, info) {
+            self.error = Some(stale_result(&AUTOSEG));
+            return;
+        }
+        let Some(study) = self.slots[p.slot].study.as_ref() else {
+            return;
+        };
+        let roi = self
+            .autoseg_dialog
+            .as_ref()
+            .and_then(|d| d.ts.task_options(&d.model).ok())
+            .map(|t| t.roi_subset)
+            .unwrap_or_default();
+        let stats = workflow::totalseg::statistics(result, &study.volume, &roi, &p.stats);
+        let text = autoseg::stats::statistics_json(&stats);
+        self.ask_save(
+            "Save the statistics",
+            "statistics.json",
+            None,
+            Some(JSON_FILES),
+            move |app, path| {
+                if let Err(e) = std::fs::write(&path, &text) {
+                    app.error = Some(format!("Could not write {}: {e}", path.display()));
+                }
+            },
+        );
+    }
+}
+
 fn download_note(need: u64) -> String {
     if need == 0 {
         "weights cached ✔".to_string()

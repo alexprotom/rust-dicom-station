@@ -12,9 +12,21 @@
 //!   Each label is then grown by 3 mm into the background, undoing the
 //!   erosion the training labels were made with.
 //!
+//! * `vertebrae_pp_refined` ([`refine_vertebrae`]): those labels grown by
+//!   2 mm more on the scan's own grid and cut to the vertebral bodies the
+//!   `vertebrae_body` model finds (`refine_vertebrae_pp_with_body_mask`).
+//! * `--remove_small_blobs` ([`remove_small_blobs`]): pieces of any class
+//!   no larger than a volume (200 mm³ unless told) are removed
+//!   (`remove_small_blobs_multilabel` over every class).
+//! * The `body` task's derived masks ([`skin`]): the skin, a shell of the
+//!   body three voxels deep within -200..250 HU (`extract_skin`).
+//!
 //! Connectivity is scipy's `ndimage.label` default, the six face
 //! neighbours, and components are numbered in raster order as scipy numbers
-//! them, so ties resolve the way upstream's do.
+//! them, so ties resolve the way upstream's do. The functions take any grid
+//! in C order (`dims[2]` fastest); `tests/data/totalseg-ops.json` holds
+//! upstream's own functions' answers on small grids, which the tests below
+//! are held to voxel for voxel.
 
 /// Six-connected components of `mask` on a C-order grid of `dims`.
 /// Returns the component id per voxel (0 = background, ids from 1 in raster
@@ -114,6 +126,227 @@ pub fn body(data: &mut [u8], dims: [usize; 3], spacing: [f64; 3], classes: &[&st
     }
 }
 
+/// The volume of one voxel in mm³ as numpy computes it from a NIfTI
+/// header's zooms: each spacing as a `float32`, multiplied in `float32`.
+pub fn voxel_mm3_f32(spacing: [f64; 3]) -> f64 {
+    let [a, b, c] = spacing.map(|s| s as f32);
+    f64::from(a * b * c)
+}
+
+/// Six-connected pieces of equal non-zero label: `ndimage.label` run on
+/// each class's mask in turn, in one walk. Returns the piece per voxel
+/// (0 = background) and the voxel count per piece (index 0 unused).
+pub fn label_components(data: &[u8], dims: [usize; 3]) -> (Vec<u32>, Vec<u64>) {
+    let [d0, d1, d2] = dims;
+    let n = d0 * d1 * d2;
+    debug_assert_eq!(data.len(), n);
+    let mut id = vec![0u32; n];
+    let mut sizes = vec![0u64];
+    let mut stack: Vec<usize> = Vec::new();
+    for start in 0..n {
+        let l = data[start];
+        if l == 0 || id[start] != 0 {
+            continue;
+        }
+        let c = sizes.len() as u32;
+        sizes.push(0);
+        id[start] = c;
+        stack.push(start);
+        while let Some(v) = stack.pop() {
+            sizes[c as usize] += 1;
+            let a = v / (d1 * d2);
+            let b = (v / d2) % d1;
+            let e = v % d2;
+            let mut visit = |w: usize| {
+                if data[w] == l && id[w] == 0 {
+                    id[w] = c;
+                    stack.push(w);
+                }
+            };
+            if a > 0 {
+                visit(v - d1 * d2);
+            }
+            if a + 1 < d0 {
+                visit(v + d1 * d2);
+            }
+            if b > 0 {
+                visit(v - d2);
+            }
+            if b + 1 < d1 {
+                visit(v + d2);
+            }
+            if e > 0 {
+                visit(v - 1);
+            }
+            if e + 1 < d2 {
+                visit(v + 1);
+            }
+        }
+    }
+    (id, sizes)
+}
+
+/// TotalSegmentator's `--remove_small_blobs`: every six-connected piece of
+/// any class with `max_voxels` voxels or fewer is removed (upstream's
+/// `interval=[thr / voxel_volume, 1e10]`, whose test is `count <= lower`).
+/// Returns how many voxels were cleared.
+pub fn remove_small_blobs(data: &mut [u8], dims: [usize; 3], max_voxels: f64) -> u64 {
+    let (id, sizes) = label_components(data, dims);
+    let mut cleared = 0;
+    for (l, &c) in data.iter_mut().zip(&id) {
+        if c != 0 && sizes[c as usize] as f64 <= max_voxels {
+            *l = 0;
+            cleared += 1;
+        }
+    }
+    cleared
+}
+
+/// One binary dilation with the six-neighbourhood (scipy's
+/// `binary_dilation` with its default structure; nothing comes in from
+/// outside the grid).
+pub fn dilate6(mask: &[bool], dims: [usize; 3]) -> Vec<bool> {
+    let [d0, d1, d2] = dims;
+    let mut out = mask.to_vec();
+    for v in 0..mask.len() {
+        if mask[v] {
+            continue;
+        }
+        let a = v / (d1 * d2);
+        let b = (v / d2) % d1;
+        let e = v % d2;
+        out[v] = (a > 0 && mask[v - d1 * d2])
+            || (a + 1 < d0 && mask[v + d1 * d2])
+            || (b > 0 && mask[v - d2])
+            || (b + 1 < d1 && mask[v + d2])
+            || (e > 0 && mask[v - 1])
+            || (e + 1 < d2 && mask[v + 1]);
+    }
+    out
+}
+
+/// `iterations` binary erosions with the six-neighbourhood (scipy's
+/// `binary_erosion`, `border_value=0`: a voxel on the grid's edge has
+/// background beyond it).
+pub fn erode6(mask: &[bool], dims: [usize; 3], iterations: usize) -> Vec<bool> {
+    let [d0, d1, d2] = dims;
+    let mut cur = mask.to_vec();
+    let mut next = cur.clone();
+    for _ in 0..iterations {
+        for v in 0..cur.len() {
+            if !cur[v] {
+                next[v] = false;
+                continue;
+            }
+            let a = v / (d1 * d2);
+            let b = (v / d2) % d1;
+            let e = v % d2;
+            next[v] = a > 0
+                && cur[v - d1 * d2]
+                && a + 1 < d0
+                && cur[v + d1 * d2]
+                && b > 0
+                && cur[v - d2]
+                && b + 1 < d1
+                && cur[v + d2]
+                && e > 0
+                && cur[v - 1]
+                && e + 1 < d2
+                && cur[v + 1];
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    cur
+}
+
+/// The skin of the `body` task (`extract_skin`): the body grown by one
+/// voxel, less the same grown body eroded three times, kept where the image
+/// is between -200 and 250 HU (exclusive), without the pieces of five
+/// voxels or fewer. `value(v)` is voxel `v`'s value; `body` the union of
+/// the task's two classes.
+pub fn skin(value: impl Fn(usize) -> f64, body: &[bool], dims: [usize; 3]) -> Vec<bool> {
+    let grown = dilate6(body, dims);
+    let inner = erode6(&grown, dims, 3);
+    let mut shell: Vec<u8> = grown
+        .iter()
+        .zip(&inner)
+        .enumerate()
+        .map(|(v, (&g, &i))| {
+            let x = value(v);
+            u8::from(g && !i && x > -200.0 && x < 250.0)
+        })
+        .collect();
+    remove_small_blobs(&mut shell, dims, 5.0);
+    shell.into_iter().map(|s| s != 0).collect()
+}
+
+/// `vertebrae_pp_refined` (`refine_vertebrae_pp_with_body_mask`): every
+/// vertebra of `labels` (the `vertebrae_pp` task's, 1..=`classes`) grown by
+/// `dilation_mm` into the background through upstream's ellipsoid, then
+/// cleared wherever `body` (the `vertebrae_body` task's labels) is not its
+/// class 1, the vertebral body.
+///
+/// The ellipsoid is not symmetric when the radius is not a whole number of
+/// voxels (`np.ogrid[-r:r+1]` starts at `-r`), so the result depends on the
+/// direction of the grid's axes: the caller hands the grid the way upstream
+/// sees it (see [`las_flips`]).
+pub fn refine_vertebrae(
+    labels: &mut [u8],
+    body: &[u8],
+    dims: [usize; 3],
+    spacing: [f64; 3],
+    dilation_mm: f64,
+    classes: usize,
+) {
+    let all: Vec<u8> = (1..=classes.min(255) as u8).collect();
+    let grown = dilate_labels(labels, dims, spacing, dilation_mm, &all);
+    for ((l, g), &b) in labels.iter_mut().zip(grown).zip(body) {
+        *l = if b == 1 { g } else { 0 };
+    }
+}
+
+/// Which axes of a scan's grid in C order (`[k, j, i]`: slices, rows,
+/// columns) run against the NIfTI image TotalSegmentator reads a DICOM
+/// series as: `dicom2nifti` with `reorient_nifti=True`, whose array axes
+/// increase toward the patient's left, anterior and superior (LAS).
+pub fn las_flips(volume: &crate::volume::Volume) -> [bool; 3] {
+    use rds_core::geometry::Vec3;
+    let (perm, flip) = volume.grid().axes_toward([
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ]);
+    // flip_ijk[v]: volume axis v (0 = i, 1 = j, 2 = k) runs against its target.
+    let mut flip_ijk = [false; 3];
+    for a in 0..3 {
+        flip_ijk[perm[a]] = flip[a];
+    }
+    [flip_ijk[2], flip_ijk[1], flip_ijk[0]]
+}
+
+/// `data` (C order, `dims`) with the axes `flips` names reversed; its own
+/// inverse.
+pub fn flip_axes<T: Copy>(data: &[T], dims: [usize; 3], flips: [bool; 3]) -> Vec<T> {
+    if flips == [false; 3] {
+        return data.to_vec();
+    }
+    let [d0, d1, d2] = dims;
+    let mut out = Vec::with_capacity(data.len());
+    for a in 0..d0 {
+        let sa = if flips[0] { d0 - 1 - a } else { a };
+        for b in 0..d1 {
+            let sb = if flips[1] { d1 - 1 - b } else { b };
+            let row = (sa * d1 + sb) * d2;
+            if flips[2] {
+                out.extend(data[row..row + d2].iter().rev());
+            } else {
+                out.extend_from_slice(&data[row..row + d2]);
+            }
+        }
+    }
+    out
+}
+
 /// True when two different non-zero labels share a face anywhere.
 fn labels_touch(data: &[u8], dims: [usize; 3]) -> bool {
     let [_, d1, d2] = dims;
@@ -159,19 +392,22 @@ fn dilate_labels(
         return out;
     }
     // The structuring element exactly as numpy builds it:
-    // `np.ogrid[-r:r+1]` per axis, kept where sum((v / r)^2) <= 1, centred
-    // on index n // 2 as scipy centres it.
+    // `np.ogrid[-r:r+1]` per axis, kept where the sum of `(v * v) / (r * r)`
+    // is at most 1 (that expression, so a voxel on the boundary rounds as
+    // there), centred on index n // 2 as scipy centres it: an element of
+    // even length reaches one voxel further toward lower indices.
     let radii: [f64; 3] = std::array::from_fn(|a| radius_mm / spacing[a]);
     let vals: [Vec<f64>; 3] = std::array::from_fn(|a| {
         let r = radii[a];
         let n = (2.0 * r + 1.0).ceil() as usize;
         (0..n).map(|e| -r + e as f64).collect()
     });
+    let term = |v: f64, r: f64| (v * v) / (r * r);
     let mut offsets: Vec<[isize; 3]> = Vec::new();
     for (e0, v0) in vals[0].iter().enumerate() {
         for (e1, v1) in vals[1].iter().enumerate() {
             for (e2, v2) in vals[2].iter().enumerate() {
-                let s = (v0 / radii[0]).powi(2) + (v1 / radii[1]).powi(2) + (v2 / radii[2]).powi(2);
+                let s = term(*v0, radii[0]) + term(*v1, radii[1]) + term(*v2, radii[2]);
                 if s <= 1.0 {
                     offsets.push([
                         e0 as isize - (vals[0].len() / 2) as isize,
@@ -310,7 +546,7 @@ pub fn vertebrae_pp(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -481,6 +717,110 @@ mod tests {
             let want = dilate_label_by_label(&data, dims, &offsets, &labels);
             assert_eq!(dilate_labels(&data, dims, spacing, radius, &labels), want);
         }
+    }
+
+    /// `tests/data/totalseg-ops.json`: TotalSegmentator's own functions'
+    /// answers on small grids (written by a script that runs them verbatim
+    /// out of upstream's sources; see its `upstream_commit`).
+    pub(crate) fn ops_fixture() -> serde_json::Value {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/data/totalseg-ops.json"
+        );
+        serde_json::from_str(&std::fs::read_to_string(path).expect("totalseg-ops.json"))
+            .expect("fixture JSON")
+    }
+
+    pub(crate) fn u8s(v: &serde_json::Value) -> Vec<u8> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u8)
+            .collect()
+    }
+
+    pub(crate) fn dims_of(v: &serde_json::Value) -> [usize; 3] {
+        let a = v.as_array().unwrap();
+        std::array::from_fn(|i| a[i].as_u64().unwrap() as usize)
+    }
+
+    fn spacing_of(v: &serde_json::Value) -> [f64; 3] {
+        let a = v.as_array().unwrap();
+        std::array::from_fn(|i| a[i].as_f64().unwrap())
+    }
+
+    #[test]
+    fn small_blobs_go_as_upstream_removes_them() {
+        let f = &ops_fixture()["blobs"];
+        let dims = dims_of(&f["shape"]);
+        let mut d = u8s(&f["input"]);
+        let thr = f["thr_mm3"].as_f64().unwrap() / voxel_mm3_f32(spacing_of(&f["spacing"]));
+        remove_small_blobs(&mut d, dims, thr);
+        assert_eq!(d, u8s(&f["output"]));
+    }
+
+    #[test]
+    fn the_refined_vertebrae_are_upstreams() {
+        let f = &ops_fixture()["refine"];
+        let dims = dims_of(&f["shape"]);
+        let mut l = u8s(&f["labels"]);
+        refine_vertebrae(
+            &mut l,
+            &u8s(&f["body"]),
+            dims,
+            spacing_of(&f["spacing"]),
+            f["dilation_mm"].as_f64().unwrap(),
+            24,
+        );
+        assert_eq!(l, u8s(&f["output"]));
+    }
+
+    #[test]
+    fn the_skin_is_upstreams() {
+        let f = &ops_fixture()["skin"];
+        let dims = dims_of(&f["shape"]);
+        let ct: Vec<f64> = f["ct"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap())
+            .collect();
+        let body: Vec<bool> = u8s(&f["body"]).iter().map(|&b| b != 0).collect();
+        let s: Vec<u8> = skin(|v| ct[v], &body, dims)
+            .into_iter()
+            .map(u8::from)
+            .collect();
+        assert_eq!(s, u8s(&f["output"]));
+    }
+
+    #[test]
+    fn flipping_axes_is_its_own_inverse_and_reverses_them() {
+        let dims = [2, 3, 4];
+        let d: Vec<u8> = (0..24).collect();
+        let f = flip_axes(&d, dims, [true, false, true]);
+        assert_eq!(f[0], d[15]);
+        assert_eq!(flip_axes(&f, dims, [true, false, true]), d);
+        assert_eq!(flip_axes(&d, dims, [false; 3]), d);
+        // Axis 2 reversed: the first row reads backwards.
+        assert_eq!(
+            &flip_axes(&d, dims, [false, false, true])[..4],
+            &[3, 2, 1, 0]
+        );
+    }
+
+    #[test]
+    fn an_axial_scan_from_head_to_foot_flips_rows_and_slices_for_las() {
+        use rds_core::geometry::Vec3;
+        let mut v = crate::volume::Volume::empty();
+        v.row_dir = Vec3::new(1.0, 0.0, 0.0);
+        v.col_dir = Vec3::new(0.0, 1.0, 0.0);
+        // Slices from the head down.
+        v.normal = Vec3::new(0.0, 0.0, -1.0);
+        // C order [k, j, i]: slices run against superior, rows against
+        // anterior (LPS y grows posterior), columns with left.
+        assert_eq!(las_flips(&v), [true, true, false]);
+        v.normal = Vec3::new(0.0, 0.0, 1.0);
+        assert_eq!(las_flips(&v), [false, true, false]);
     }
 
     #[test]
