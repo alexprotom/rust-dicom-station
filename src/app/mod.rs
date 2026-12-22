@@ -232,6 +232,8 @@ struct AutosegDialog {
     /// the results window, where the organs are picked; the scope has to
     /// be known before the run.
     output: ToolOutput,
+    /// TotalSegmentator's own options, as the section shows them.
+    ts: dialogs::TsChoices,
 }
 
 /// A finished auto-segmentation waiting for the user to choose organs: one
@@ -247,6 +249,10 @@ struct AutosegPending {
     output: ToolOutput,
     /// Name the structures by AAPM TG-263 where a class has a TG-263 name.
     tg263: bool,
+    /// How *Save statistics* computes them (TotalSegmentator's
+    /// `--stats_aggregation`, `--stats_include_incomplete`,
+    /// `--statistics_extra`).
+    stats: autoseg::stats::StatsOptions,
 }
 
 // Dose display settings

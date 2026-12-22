@@ -98,6 +98,241 @@ pub enum Post {
         classes: &'static [&'static str],
         dilation_mm: f64,
     },
+    /// `vertebrae_pp_refined`: [`Post::VertebraePp`], then the task `body`
+    /// runs on the whole scan and the vertebrae are grown by `dilation_mm`
+    /// and cut to its class 1 on the scan's grid ([`post::refine_vertebrae`]).
+    VertebraePpRefined {
+        body: &'static str,
+        dilation_mm: f64,
+    },
+}
+
+/// What TotalSegmentator's command line adds to a run of a task beyond the
+/// model (`python_api.totalsegmentator`, 2.18). The default changes
+/// nothing; a crop model runs with the default whatever the task's.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaskOptions {
+    /// `--roi_subset`: only these classes of a `total` task (its class
+    /// names). The scan is first cut to their bounding box, widened by
+    /// 20 mm, as the 6 mm `total` model finds them (3 mm with
+    /// [`TaskOptions::robust_crop`], and always for MR); only the sub-models
+    /// that predict one of them run; the other labels are cleared. Empty:
+    /// every class.
+    pub roi_subset: Vec<String>,
+    /// `--robust_crop` (with a ROI subset, `--roi_subset_robust`): a crop is
+    /// found by the 3 mm `total` model instead of the 6 mm one.
+    pub robust_crop: bool,
+    /// `--body_seg`: a task with no crop of its own runs on the bounding box
+    /// of the body (widened by 3 mm) as the 6 mm body model finds it; a
+    /// speed-up for scans with much air around the patient. Ignored for MR
+    /// tasks, as upstream ignores it.
+    pub body_seg: bool,
+    /// `--remove_small_blobs`: pieces of a class (six-connected) of at most
+    /// this many mm³ are removed (upstream's default 200 mm³).
+    pub remove_small_blobs_mm3: Option<f64>,
+    /// `--no_derived_masks`: the `body` task's `body` and `skin` are not
+    /// made.
+    pub no_derived_masks: bool,
+}
+
+/// What a run's networks see of the scan: the bounding box of `ids` in the
+/// labels of `by`, run on the whole scan, widened by `addon_mm`.
+#[derive(Clone, Debug)]
+pub struct Region {
+    pub by: &'static NnTask,
+    /// Labels of `by`'s table.
+    pub ids: Vec<u8>,
+    /// Their names, for a note when none is found.
+    pub names: Vec<String>,
+    pub addon_mm: f64,
+    pub why: RegionWhy,
+}
+
+/// Why a run is cropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionWhy {
+    /// The task's own crop rule.
+    Task,
+    /// `--roi_subset`.
+    Roi,
+    /// `--body_seg`.
+    Body,
+}
+
+/// Whether `task` is one of the `total` tasks `--roi_subset` applies to
+/// (upstream: a task name starting with `total`).
+pub fn takes_roi_subset(task: &NnTask) -> bool {
+    task.key.starts_with("total")
+}
+
+/// The task labels of `names` in `task`'s table, or an error naming the
+/// unknown ones, each with the closest class name when there is one
+/// (`validate_roi_subset`, before anything is downloaded or run).
+pub fn roi_labels(task: &NnTask, names: &[String]) -> Result<Vec<u8>> {
+    let mut ids = Vec::new();
+    let mut unknown = Vec::new();
+    for n in names {
+        match task.label_of(n) {
+            Some(l) => {
+                if !ids.contains(&l) {
+                    ids.push(l)
+                }
+            }
+            None => match closest_class(task.classes, n) {
+                Some(c) => unknown.push(format!("'{}' (did you mean '{c}'?)", n.trim())),
+                None => unknown.push(format!("'{}'", n.trim())),
+            },
+        }
+    }
+    if !unknown.is_empty() {
+        bail!(
+            "the ROI subset names classes that are not part of '{}': {}",
+            task.key,
+            unknown.join(", ")
+        );
+    }
+    Ok(ids)
+}
+
+/// The class name most like `name`, if one is like it at all: Python's
+/// `difflib.get_close_matches(name, classes, n=1)` with its 0.6 cutoff,
+/// on the ratio of matching characters (twice the longest common
+/// subsequence over the two lengths, which bounds difflib's own ratio).
+pub fn closest_class(classes: &[&'static str], name: &str) -> Option<&'static str> {
+    let a: Vec<char> = name.trim().to_lowercase().chars().collect();
+    let mut best: Option<(&'static str, f64)> = None;
+    for &c in classes {
+        let b: Vec<char> = c.to_lowercase().chars().collect();
+        let mut prev = vec![0usize; b.len() + 1];
+        for &x in &a {
+            let mut cur = vec![0usize; b.len() + 1];
+            for (j, &y) in b.iter().enumerate() {
+                cur[j + 1] = if x == y {
+                    prev[j] + 1
+                } else {
+                    prev[j + 1].max(cur[j])
+                };
+            }
+            prev = cur;
+        }
+        let ratio = 2.0 * prev[b.len()] as f64 / (a.len() + b.len()).max(1) as f64;
+        if ratio >= 0.6 && best.is_none_or(|(_, r)| ratio > r) {
+            best = Some((c, ratio));
+        }
+    }
+    best.map(|(c, _)| c)
+}
+
+/// The coarse model a `--roi_subset` crop of `task` is found with: the
+/// 3 mm `total_mr` model for MR, else the 6 mm `total` of the task's
+/// generation (3 mm when `robust`).
+fn roi_crop_model(task: &NnTask, robust: bool) -> &'static NnTask {
+    use super::total;
+    if task.modality == Modality::Mr {
+        &total::TOTAL_MR_FAST
+    } else if task.key.starts_with("total_v3") {
+        if robust {
+            &total::TOTAL_V3_FAST
+        } else {
+            &total::TOTAL_V3_FASTEST
+        }
+    } else if robust {
+        &total::TOTAL_FAST
+    } else {
+        &total::TOTAL_FASTEST
+    }
+}
+
+/// Where `task` runs under `opts`, as upstream decides it: the task's own
+/// crop (its coarse model the 3 mm `total` under `robust_crop`); else the
+/// ROI subset's; else the body's under `body_seg`; else the whole scan
+/// (`None`).
+pub fn region_of(task: &NnTask, opts: &TaskOptions) -> Result<Option<Region>> {
+    if !opts.roi_subset.is_empty() && !takes_roi_subset(task) {
+        bail!(
+            "a ROI subset works only with the TotalSegmentator `total` tasks, not '{}'",
+            task.key
+        );
+    }
+    if let Some(crop) = task.crop {
+        let by = match crop.by {
+            CropBy::Total6mm if opts.robust_crop => CropBy::Total3mm,
+            b => b,
+        };
+        let by = by
+            .task()
+            .with_context(|| format!("task '{}': unknown crop model", task.key))?;
+        let mut ids = Vec::with_capacity(crop.classes.len());
+        for c in crop.classes {
+            ids.push(
+                by.label_of(c)
+                    .with_context(|| format!("crop class '{c}' is not one of '{}'", by.key))?,
+            );
+        }
+        return Ok(Some(Region {
+            by,
+            ids,
+            names: crop.classes.iter().map(|c| c.to_string()).collect(),
+            addon_mm: crop.addon_mm,
+            why: RegionWhy::Task,
+        }));
+    }
+    if !opts.roi_subset.is_empty() {
+        roi_labels(task, &opts.roi_subset)?;
+        let by = roi_crop_model(task, opts.robust_crop);
+        let mut ids = Vec::new();
+        let mut names = Vec::new();
+        for n in &opts.roi_subset {
+            let name = task.class_name(task.label_of(n).unwrap_or(0));
+            let l = by
+                .label_of(name)
+                .with_context(|| format!("'{name}' is not one of '{}'", by.key))?;
+            if !ids.contains(&l) {
+                ids.push(l);
+                names.push(name.to_string());
+            }
+        }
+        return Ok(Some(Region {
+            by,
+            ids,
+            names,
+            addon_mm: 20.0,
+            why: RegionWhy::Roi,
+        }));
+    }
+    if opts.body_seg && task.modality != Modality::Mr {
+        let by = &super::total::BODY_FAST;
+        return Ok(Some(Region {
+            by,
+            ids: (1..=by.classes.len() as u8).collect(),
+            names: vec!["body".into()],
+            addon_mm: 3.0,
+            why: RegionWhy::Body,
+        }));
+    }
+    Ok(None)
+}
+
+/// The parts of `task` a run under `opts` uses: those `mask` selects (all
+/// when `None`), and with a ROI subset only those that predict one of its
+/// classes (upstream computes "only the parts containing the roi subset").
+pub fn parts_for(task: &NnTask, mask: Option<&[bool]>, opts: &TaskOptions) -> Result<Vec<bool>> {
+    let roi = if opts.roi_subset.is_empty() || task.parts.len() < 2 {
+        None
+    } else {
+        Some(roi_labels(task, &opts.roi_subset)?)
+    };
+    Ok(task
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            mask.is_none_or(|m| m.get(i).copied().unwrap_or(true))
+                && roi
+                    .as_ref()
+                    .is_none_or(|ids| p.lut.iter().any(|t| *t != 0 && ids.contains(t)))
+        })
+        .collect())
 }
 
 /// Which of a model's cross-validation folds a task runs.
@@ -153,18 +388,43 @@ impl NnTask {
     /// The specs a run downloads: its parts (the ones `parts` selects) and,
     /// recursively, its crop model's.
     pub fn specs(&self, parts: Option<&[bool]>) -> Vec<ModelSpec> {
+        self.specs_with(parts, &TaskOptions::default())
+    }
+
+    /// [`NnTask::specs`] for a run under `opts`: its region's coarse model
+    /// in place of the task's own (a ROI subset, a robust crop, a body
+    /// crop), only the parts a ROI subset needs, and the model a
+    /// refinement runs.
+    pub fn specs_with(&self, parts: Option<&[bool]>, opts: &TaskOptions) -> Vec<ModelSpec> {
+        let mask = parts_for(self, parts, opts).unwrap_or_else(|_| vec![true; self.parts.len()]);
         let mut out: Vec<ModelSpec> = self
             .parts
             .iter()
-            .enumerate()
-            .filter(|(i, _)| parts.is_none_or(|m| m.get(*i).copied().unwrap_or(true)))
-            .map(|(_, p)| p.spec)
+            .zip(&mask)
+            .filter(|(_, on)| **on)
+            .map(|(p, _)| p.spec)
             .collect();
-        if let Some(t) = self.crop.and_then(|c| c.by.task()) {
+        let mut add = |t: &NnTask| {
             for s in t.specs(None) {
                 if !out.iter().any(|o| o.key == s.key) {
                     out.push(s);
                 }
+            }
+        };
+        match region_of(self, opts) {
+            Ok(Some(r)) => add(r.by),
+            Ok(None) => {}
+            // A ROI subset that names no class runs nothing; what the task
+            // alone would need is still the best answer to "what is missing".
+            Err(_) => {
+                if let Some(t) = self.crop.and_then(|c| c.by.task()) {
+                    add(t);
+                }
+            }
+        }
+        if let Post::VertebraePpRefined { body, .. } = self.post {
+            if let Some(t) = task_by_key(body) {
+                add(t);
             }
         }
         out
@@ -226,6 +486,8 @@ pub struct NnOptions {
     pub parts: Option<Vec<bool>>,
     /// How the labels reach the scan's grid.
     pub export: Export,
+    /// TotalSegmentator's run options (ROI subset, crops, small pieces).
+    pub task: TaskOptions,
 }
 
 /// How a task's labels reach the scan's own grid.
@@ -271,9 +533,19 @@ pub struct TaskLabels {
 
 /// Bytes still to download before `task` runs offline.
 pub fn download_needed(task: &NnTask, parts: Option<&[bool]>, root: &Path) -> u64 {
+    download_needed_with(task, parts, &TaskOptions::default(), root)
+}
+
+/// [`download_needed`] for a run under `opts` ([`NnTask::specs_with`]).
+pub fn download_needed_with(
+    task: &NnTask,
+    parts: Option<&[bool]>,
+    opts: &TaskOptions,
+    root: &Path,
+) -> u64 {
     let mut urls: Vec<&str> = Vec::new();
     let mut bytes = 0;
-    for s in task.specs(parts) {
+    for s in task.specs_with(parts, opts) {
         let dir = root.join(s.home.subdir());
         // Two trainings of one release zip are one download.
         let shared = s.source == weights::Source::Release && urls.contains(&s.url);
@@ -339,97 +611,183 @@ pub fn run_task_labels(
     window: (f32, f32),
     progress: &Progress,
 ) -> Result<TaskLabels> {
+    let region = region_of(task, &opts.task)?;
+    let mask = parts_for(task, opts.parts.as_deref(), &opts.task)?;
     let parts: Vec<Part> = task
         .parts
         .iter()
-        .enumerate()
-        .filter(|(i, _)| {
-            opts.parts
-                .as_ref()
-                .is_none_or(|m| m.get(*i).copied().unwrap_or(true))
-        })
-        .map(|(_, p)| *p)
+        .zip(&mask)
+        .filter(|(_, on)| **on)
+        .map(|(p, _)| *p)
         .collect();
     if parts.is_empty() {
-        bail!("no sub-models selected");
-    }
-    let (base, span) = window;
-    let Some(crop) = task.crop else {
-        let (labels, device) = run_parts(volume, task, &parts, opts, root, window, progress)?;
-        return Ok(TaskLabels {
-            labels,
-            device,
-            notes: Vec::new(),
-        });
-    };
-    let by = crop
-        .by
-        .task()
-        .with_context(|| format!("task '{}': unknown crop model", task.key))?;
-    let coarse_span = 0.3 * span;
-    let coarse = run_task_labels(
-        volume,
-        by,
-        &NnOptions {
-            device: opts.device,
-            parts: None,
-            export: opts.export,
-        },
-        root,
-        (base, coarse_span),
-        progress,
-    )
-    .with_context(|| format!("crop model for '{}'", task.label))?;
-    let mut ids = Vec::with_capacity(crop.classes.len());
-    for c in crop.classes {
-        ids.push(
-            by.label_of(c)
-                .with_context(|| format!("crop class '{c}' is not one of '{}'", by.key))?,
+        if opts.task.roi_subset.is_empty() {
+            bail!("no sub-models selected");
+        }
+        bail!(
+            "none of the sub-models selected predicts {}",
+            opts.task.roi_subset.join(", ")
         );
     }
-    let Some((lo, hi)) = crop_box(
-        &coarse.labels,
-        volume.dims,
-        volume.spacing,
-        &ids,
-        crop.addon_mm,
-    ) else {
-        return Ok(TaskLabels {
-            labels: vec![0; volume.data.len()],
-            device: coarse.device,
-            notes: vec![format!(
-                "{} found none of {}, so there was nothing to segment",
-                by.label,
-                crop.classes.join(", ")
-            )],
-        });
+    let roi = if opts.task.roi_subset.is_empty() {
+        None
+    } else {
+        Some(roi_labels(task, &opts.task.roi_subset)?)
     };
-    let (sub, lo, hi) = volume.crop(lo, hi);
-    let (part_labels, device) = run_parts(
-        &sub,
-        task,
-        &parts,
-        opts,
-        root,
-        (base + coarse_span, span - coarse_span),
-        progress,
-    )?;
-    let mut labels = paste_labels(volume.dims, lo, hi, &part_labels);
-    if let Post::RemoveOutside {
-        classes,
-        dilation_mm,
-    } = task.post
-    {
-        let keep: Vec<u8> = classes.iter().filter_map(|c| by.label_of(c)).collect();
-        let mean = volume.spacing.iter().sum::<f64>() / 3.0;
-        let iterations = (dilation_mm / mean) as usize;
-        remove_outside(&mut labels, &coarse.labels, volume.dims, &keep, iterations);
+    let (base, span) = window;
+    // A refinement runs a second task on the whole scan after this one.
+    let refine = match task.post {
+        Post::VertebraePpRefined { body, dilation_mm } => Some((
+            task_by_key(body)
+                .with_context(|| format!("task '{}': unknown task '{body}'", task.key))?,
+            dilation_mm,
+        )),
+        _ => None,
+    };
+    let own_span = if refine.is_some() { 0.6 * span } else { span };
+    let mut notes = Vec::new();
+    let (mut labels, device) = match region {
+        None => run_parts(volume, task, &parts, opts, root, (base, own_span), progress)?,
+        Some(region) => {
+            let by = region.by;
+            let coarse_span = 0.3 * own_span;
+            // The coarse model runs with nothing of the caller's options
+            // but the device and the export.
+            let coarse = run_task_labels(
+                volume,
+                by,
+                &NnOptions {
+                    device: opts.device,
+                    parts: None,
+                    export: opts.export,
+                    task: TaskOptions::default(),
+                },
+                root,
+                (base, coarse_span),
+                progress,
+            )
+            .with_context(|| format!("crop model for '{}'", task.label))?;
+            let Some((lo, hi)) = crop_box(
+                &coarse.labels,
+                volume.dims,
+                volume.spacing,
+                &region.ids,
+                region.addon_mm,
+            ) else {
+                return Ok(TaskLabels {
+                    labels: vec![0; volume.data.len()],
+                    device: coarse.device,
+                    notes: vec![format!(
+                        "{} found none of {}, so there was nothing to segment",
+                        by.label,
+                        region.names.join(", ")
+                    )],
+                });
+            };
+            if region.why != RegionWhy::Task {
+                notes.push(format!(
+                    "cropped to {} as {} finds {} ({} of {} voxels)",
+                    match region.why {
+                        RegionWhy::Roi => "the region of the structures asked for",
+                        _ => "the body",
+                    },
+                    by.label,
+                    if region.why == RegionWhy::Roi {
+                        "them"
+                    } else {
+                        "it"
+                    },
+                    (0..3).map(|a| hi[a] - lo[a]).product::<usize>(),
+                    volume.data.len()
+                ));
+            }
+            let (sub, lo, hi) = volume.crop(lo, hi);
+            let (part_labels, device) = run_parts(
+                &sub,
+                task,
+                &parts,
+                opts,
+                root,
+                (base + coarse_span, own_span - coarse_span),
+                progress,
+            )?;
+            let mut labels = paste_labels(volume.dims, lo, hi, &part_labels);
+            if let (
+                Post::RemoveOutside {
+                    classes,
+                    dilation_mm,
+                },
+                RegionWhy::Task,
+            ) = (task.post, region.why)
+            {
+                let keep: Vec<u8> = classes.iter().filter_map(|c| by.label_of(c)).collect();
+                let mean = volume.spacing.iter().sum::<f64>() / 3.0;
+                let iterations = (dilation_mm / mean) as usize;
+                remove_outside(&mut labels, &coarse.labels, volume.dims, &keep, iterations);
+            }
+            (labels, device)
+        }
+    };
+    if let Some((body_task, dilation_mm)) = refine {
+        let body = run_task_labels(
+            volume,
+            body_task,
+            &NnOptions {
+                device: opts.device,
+                parts: None,
+                export: opts.export,
+                task: TaskOptions::default(),
+            },
+            root,
+            (base + own_span, span - own_span),
+            progress,
+        )
+        .with_context(|| format!("{} for '{}'", body_task.label, task.label))?;
+        progress.report(1.0, "Refining the vertebrae with the vertebral bodies");
+        refine_on_scan(
+            volume,
+            &mut labels,
+            &body.labels,
+            dilation_mm,
+            task.classes.len(),
+        );
+    }
+    if let Some(ids) = roi {
+        let mut keep = [false; 256];
+        for l in ids {
+            keep[l as usize] = true;
+        }
+        for l in labels.iter_mut() {
+            if !keep[*l as usize] {
+                *l = 0;
+            }
+        }
     }
     Ok(TaskLabels {
         labels,
         device,
-        notes: Vec::new(),
+        notes,
     })
+}
+
+/// [`post::refine_vertebrae`] on a scan's grid (`Volume::data` order), in
+/// the orientation TotalSegmentator 2.18 refines in: the LAS array
+/// `dicom2nifti` makes of a DICOM series ([`post::las_flips`]).
+fn refine_on_scan(
+    volume: &Volume,
+    labels: &mut [u8],
+    body: &[u8],
+    dilation_mm: f64,
+    classes: usize,
+) {
+    let [nx, ny, nz] = volume.dims;
+    let [sx, sy, sz] = volume.spacing;
+    let dims = [nz, ny, nx];
+    let flips = post::las_flips(volume);
+    let mut l = post::flip_axes(labels, dims, flips);
+    let b = post::flip_axes(body, dims, flips);
+    post::refine_vertebrae(&mut l, &b, dims, [sz, sy, sx], dilation_mm, classes);
+    labels.copy_from_slice(&post::flip_axes(&l, dims, flips));
 }
 
 /// Clear `labels` outside the voxels of `mask` carrying one of `ids`,
@@ -979,7 +1337,7 @@ fn run_parts(
             progress.report(0.0, "Cleaning up the outline");
             post::body(&mut global, dims, grid_spacing, task.classes);
         }
-        Post::VertebraePp => {
+        Post::VertebraePp | Post::VertebraePpRefined { .. } => {
             progress.report(0.0, "Numbering the vertebrae");
             post::vertebrae_pp(
                 &mut global,
@@ -990,6 +1348,12 @@ fn run_parts(
                 task.classes,
             );
         }
+    }
+    // `--remove_small_blobs`, after the task's own rules and on the same
+    // grid, as upstream runs it.
+    if let Some(mm3) = opts.task.remove_small_blobs_mm3 {
+        progress.report(0.0, "Removing small pieces");
+        post::remove_small_blobs(&mut global, dims, mm3 / post::voxel_mm3_f32(grid_spacing));
     }
     timing::add(Stage::Post, t);
     let mut labels = if exact {
@@ -1065,6 +1429,135 @@ mod tests {
         }
         assert!(task_by_key("lung_vessels").is_some());
         assert!(task_by_key("nope").is_none());
+    }
+
+    fn roi(names: &[&str]) -> TaskOptions {
+        TaskOptions {
+            roi_subset: names.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_roi_subset_crops_with_the_coarse_model_upstream_uses() {
+        use super::super::total;
+        // v2 at 1.5 mm: the 6 mm model, 20 mm, the classes' own labels there.
+        let r = region_of(&total::TOTAL, &roi(&["liver", "spleen"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (r.by.key, r.why, r.addon_mm),
+            (total::TOTAL_FASTEST.key, RegionWhy::Roi, 20.0)
+        );
+        assert_eq!(r.ids, [5, 1]);
+        // Robust: the 3 mm model; v3 crops with its own generation's.
+        let robust = TaskOptions {
+            robust_crop: true,
+            ..roi(&["liver"])
+        };
+        assert_eq!(
+            region_of(&total::TOTAL, &robust).unwrap().unwrap().by.key,
+            total::TOTAL_FAST.key
+        );
+        assert_eq!(
+            region_of(&total::TOTAL_V3, &roi(&["vertebrae_L6"]))
+                .unwrap()
+                .unwrap()
+                .by
+                .key,
+            total::TOTAL_V3_FASTEST.key
+        );
+        // MR: always the 3 mm MR model.
+        let mr = region_of(&total::TOTAL_MR, &roi(&["liver"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(mr.by.key, total::TOTAL_MR_FAST.key);
+        // Not a `total` task: refused; an unknown name: refused with the
+        // closest one.
+        let lv = task_by_key("lung_vessels").unwrap();
+        assert!(region_of(lv, &roi(&["liver"])).is_err());
+        let e = region_of(&total::TOTAL, &roi(&["livr"])).unwrap_err();
+        assert!(format!("{e}").contains("did you mean 'liver'"), "{e}");
+    }
+
+    #[test]
+    fn the_robust_and_body_crops_change_only_what_they_apply_to() {
+        use super::super::total;
+        let lv = task_by_key("lung_nodules").unwrap();
+        let plain = region_of(lv, &TaskOptions::default()).unwrap().unwrap();
+        assert_eq!(
+            (plain.by.key, plain.why),
+            (total::TOTAL_FASTEST.key, RegionWhy::Task)
+        );
+        let robust = TaskOptions {
+            robust_crop: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            region_of(lv, &robust).unwrap().unwrap().by.key,
+            total::TOTAL_FAST.key
+        );
+        // A task cropped by another task keeps its crop model.
+        let teeth = task_by_key("teeth").unwrap();
+        assert_eq!(
+            region_of(teeth, &robust).unwrap().unwrap().by.key,
+            "craniofacial_structures"
+        );
+        let body = TaskOptions {
+            body_seg: true,
+            ..Default::default()
+        };
+        let b = region_of(&total::TOTAL, &body).unwrap().unwrap();
+        assert_eq!(
+            (b.by.key, b.why, b.addon_mm, b.ids.as_slice()),
+            (total::BODY_FAST.key, RegionWhy::Body, 3.0, &[1u8, 2][..])
+        );
+        // A task's own crop comes before the body; MR ignores the body.
+        assert_eq!(region_of(lv, &body).unwrap().unwrap().why, RegionWhy::Task);
+        assert!(region_of(&total::TOTAL_MR, &body).unwrap().is_none());
+        assert!(region_of(&total::TOTAL, &TaskOptions::default())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn a_roi_subset_runs_only_the_parts_that_predict_it() {
+        use super::super::total;
+        // Liver (organs) and heart (cardiac) of the five 1.5 mm parts.
+        let m = parts_for(&total::TOTAL, None, &roi(&["liver", "heart"])).unwrap();
+        assert_eq!(m, [true, false, true, false, false]);
+        // With a mask of the caller's too.
+        let m = parts_for(
+            &total::TOTAL,
+            Some(&[false, true, true, true, true]),
+            &roi(&["liver", "heart"]),
+        )
+        .unwrap();
+        assert_eq!(m, [false, false, true, false, false]);
+        // One network: always it.
+        assert_eq!(
+            parts_for(&total::TOTAL_FAST, None, &roi(&["liver"])).unwrap(),
+            [true]
+        );
+        // The download a ROI subset needs: its parts and the 6 mm model.
+        let keys: Vec<&str> = total::TOTAL
+            .specs_with(None, &roi(&["liver"]))
+            .iter()
+            .map(|s| s.key)
+            .collect();
+        assert_eq!(keys, ["total_part1_organs", "total_6mm"]);
+        // The refinement's second model is part of its download.
+        let refined = task_by_key("vertebrae_pp_refined").unwrap();
+        let keys: Vec<&str> = refined.specs(None).iter().map(|s| s.key).collect();
+        assert_eq!(keys, ["vertebrae_pp", "vertebrae_body"]);
+    }
+
+    #[test]
+    fn names_close_to_a_class_are_suggested() {
+        let c = ["liver", "spleen", "kidney_left", "kidney_right"];
+        assert_eq!(closest_class(&c, "Kidney_Lft"), Some("kidney_left"));
+        assert_eq!(closest_class(&c, "splen"), Some("spleen"));
+        assert_eq!(closest_class(&c, "brain"), None);
     }
 
     #[test]

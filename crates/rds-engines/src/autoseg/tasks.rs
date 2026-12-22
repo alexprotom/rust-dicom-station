@@ -10,6 +10,11 @@
 //! generator is not part of the repository (it is a reading of Python data,
 //! and the repository holds no Python).
 //!
+//! Three rows were added by hand later from the same two files at commit
+//! `88060518cc3d` (unchanged there since `2af6a1e2f17c`):
+//! `lung_vessels_LEGACY`, `vertebrae_pp_refined` and
+//! `coronary_arteries_LEGACY`.
+//!
 //! The licensed tasks (`LICENSED_TASKS`) come from the same tables; their
 //! weights are served by the TotalSegmentator licence server for the user's
 //! licence number, and their download sizes are estimates (the server
@@ -53,6 +58,25 @@ pub const SPEC_LUNG_VESSELS: ModelSpec = ModelSpec {
 };
 
 const LUT_LUNG_VESSELS: [u8; 5] = [0, 1, 2, 3, 4];
+
+// ---- lung_vessels_LEGACY ---------------------------------------------------
+pub const CLASSES_LUNG_VESSELS_LEGACY: [&str; 2] = ["lung_vessels", "lung_trachea_bronchia"];
+
+pub const SPEC_LUNG_VESSELS_LEGACY: ModelSpec = ModelSpec {
+    key: "lung_vessels_legacy",
+    label: "Lung vessels and airways (legacy)",
+    detail: "The lung vessels and the trachea and bronchi as one class each: the lung_vessels task before 2.13.",
+    url: "https://github.com/wasserth/TotalSegmentator/releases/download/v2.0.0-weights/Dataset258_lung_vessels_248subj.zip",
+    zip_bytes: 230_593_821,
+    plans: "nnUNetPlans",
+    configuration: "3d_fullres",
+    folds: 1,
+    axes: AxisOrder::Sar,
+    home: Home::TotalSegmentator,
+    source: Source::Release,
+};
+
+const LUT_LUNG_VESSELS_LEGACY: [u8; 3] = [0, 1, 2];
 
 // ---- lung_nodules ----------------------------------------------------------
 pub const CLASSES_LUNG_NODULES: [&str; 2] = ["lung", "lung_nodules"];
@@ -1029,6 +1053,23 @@ pub const SPEC_CORONARY_ARTERIES: ModelSpec = ModelSpec {
 
 const LUT_CORONARY_ARTERIES: [u8; 2] = [0, 1];
 
+// ---- coronary_arteries_LEGACY ----------------------------------------------
+pub const SPEC_CORONARY_ARTERIES_LEGACY: ModelSpec = ModelSpec {
+    key: "coronary_arteries_legacy",
+    label: "Coronary arteries (legacy)",
+    detail: "The coronary arteries at 0.7 mm: the coronary_arteries model before 2.13.",
+    url: "",
+    zip_bytes: 235_000_000,
+    plans: "nnUNetPlans",
+    configuration: "3d_fullres_high",
+    folds: 1,
+    axes: AxisOrder::Sar,
+    home: Home::TotalSegmentator,
+    source: Source::Licensed {
+        task: "coronary_arteries_LEGACY",
+    },
+};
+
 // ---- aortic_sinuses --------------------------------------------------------
 pub const CLASSES_AORTIC_SINUSES: [&str; 4] = [
     "left_ventricular_outflow_tract",
@@ -1423,7 +1464,7 @@ pub const SPEC_FACE_MR: ModelSpec = ModelSpec {
 const LUT_FACE_MR: [u8; 4] = [0, 1, 0, 0];
 
 /// Every open task, in the order the interface lists them.
-pub static TASKS: [NnTask; 26] = [
+pub static TASKS: [NnTask; 28] = [
     NnTask {
         key: "lung_vessels",
         label: "Lung airways and vessels",
@@ -1438,6 +1479,22 @@ pub static TASKS: [NnTask; 26] = [
         folds: FoldUse::All,
         step: 0.5,
         crop: Some(Crop { by: CropBy::Total3mm, classes: &["lung_upper_lobe_left", "lung_lower_lobe_left", "lung_upper_lobe_right", "lung_middle_lobe_right", "lung_lower_lobe_right"], addon_mm: 20.0 }), // configured [3, 3, 3]
+        post: Post::None,
+    },
+    NnTask {
+        key: "lung_vessels_LEGACY",
+        label: "Lung vessels and airways (legacy)",
+        group: "Thorax",
+        detail: "The lung vessels and the trachea and bronchi as one class each: the lung_vessels task before 2.13.",
+        modality: Modality::Ct,
+        licence: Licence::Apache2,
+        classes: &CLASSES_LUNG_VESSELS_LEGACY,
+        parts: &[
+            Part { spec: SPEC_LUNG_VESSELS_LEGACY, lut: &LUT_LUNG_VESSELS_LEGACY },
+        ],
+        folds: FoldUse::All,
+        step: 0.5,
+        crop: Some(Crop { by: CropBy::Total6mm, classes: &["lung_upper_lobe_left", "lung_lower_lobe_left", "lung_upper_lobe_right", "lung_middle_lobe_right", "lung_lower_lobe_right"], addon_mm: 20.0 }), // configured [3, 3, 3]
         post: Post::None,
     },
     NnTask {
@@ -1778,6 +1835,22 @@ pub static TASKS: [NnTask; 26] = [
         post: Post::VertebraePp,
     },
     NnTask {
+        key: "vertebrae_pp_refined",
+        label: "Vertebral bodies, numbered and refined",
+        group: "Bones",
+        detail: "vertebrae_pp's numbered bodies grown by 2 mm and cut to the bodies vertebrae_body finds: sharper borders, a second model's time.",
+        modality: Modality::Ct,
+        licence: Licence::Apache2,
+        classes: &CLASSES_VERTEBRAE_PP,
+        parts: &[
+            Part { spec: SPEC_VERTEBRAE_PP, lut: &LUT_VERTEBRAE_PP },
+        ],
+        folds: FoldUse::All,
+        step: 0.5,
+        crop: None,
+        post: Post::VertebraePpRefined { body: "vertebrae_body", dilation_mm: 2.0 },
+    },
+    NnTask {
         key: "vertebrae_mr",
         label: "Vertebrae and discs (MR)",
         group: "MR",
@@ -1845,7 +1918,7 @@ pub static TASKS: [NnTask; 26] = [
 
 /// The licensed tasks: weights from the TotalSegmentator licence server,
 /// for the user's licence number.
-pub static LICENSED_TASKS: [NnTask; 17] = [
+pub static LICENSED_TASKS: [NnTask; 18] = [
     NnTask {
         key: "heartchambers_highres",
         label: "Heart chambers, 1.5 mm",
@@ -1872,6 +1945,22 @@ pub static LICENSED_TASKS: [NnTask; 17] = [
         classes: &CLASSES_CORONARY_ARTERIES,
         parts: &[
             Part { spec: SPEC_CORONARY_ARTERIES, lut: &LUT_CORONARY_ARTERIES },
+        ],
+        folds: FoldUse::All,
+        step: 0.5,
+        crop: Some(Crop { by: CropBy::Total6mm, classes: &["heart"], addon_mm: 20.0 }),
+        post: Post::None,
+    },
+    NnTask {
+        key: "coronary_arteries_LEGACY",
+        label: "Coronary arteries (legacy)",
+        group: "Licensed (TotalSegmentator)",
+        detail: "The coronary arteries at 0.7 mm, cropped to the heart: the coronary_arteries model before 2.13.",
+        modality: Modality::Ct,
+        licence: Licence::TsLicensed,
+        classes: &CLASSES_CORONARY_ARTERIES,
+        parts: &[
+            Part { spec: SPEC_CORONARY_ARTERIES_LEGACY, lut: &LUT_CORONARY_ARTERIES },
         ],
         folds: FoldUse::All,
         step: 0.5,

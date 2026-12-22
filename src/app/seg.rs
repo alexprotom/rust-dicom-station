@@ -744,7 +744,7 @@ fn prepare_autoseg(
         p.set("Extracting the structures");
         // One scan of the label map fills the masks of all the chosen
         // structures.
-        let segs = Segmentation::from_label_map_many(result.dims, &result.labels, classes);
+        let segs = Segmentation::from_autoseg(&result, classes);
         drop(result);
         if p.cancelled() {
             anyhow::bail!(crate::progress::CANCELLED);
@@ -781,7 +781,7 @@ fn prepare_autoseg(
             .filter(|(label, _, _)| result.organs.iter().any(|o| o.label == *label))
             .cloned()
             .collect();
-        let segs = Segmentation::from_label_map_many(result.dims, &result.labels, &mine);
+        let segs = Segmentation::from_autoseg(&result, &mine);
         drop(result);
         out.push(info.copy(segs, Vec::new()).prepare(kind.filing(), "ORGAN"));
     }

@@ -26,6 +26,11 @@
 //! nearest-neighbour map back of TotalSegmentator up to 2.18) → merge
 //! sub-model labels through their tables → task post-processing on the
 //! scan grid.
+//!
+//! What TotalSegmentator's command line adds to a run rides in
+//! [`TaskOptions`] (`--roi_subset`, `--robust_crop`, `--body_seg`,
+//! `--remove_small_blobs`, `--no_derived_masks`); its `--statistics` are
+//! [`stats`] and its `totalseg_get_modality` is [`modality`].
 
 pub mod classes;
 pub mod config;
@@ -36,9 +41,11 @@ pub mod export;
 pub mod gpu;
 pub mod infer;
 pub mod kept;
+pub mod modality;
 pub mod net;
 pub mod post;
 pub mod preprocess;
+pub mod stats;
 pub mod task;
 pub mod tasks;
 pub mod timing;
@@ -53,7 +60,8 @@ use crate::progress::{Progress, ProgressSink};
 use crate::volume::Volume;
 pub use kept::{release_networks, KeepNetworks};
 pub use task::{
-    all_tasks, download_needed, run_task_labels, task_by_key, Export, NnOptions, NnTask, TaskLabels,
+    all_tasks, download_needed, download_needed_with, run_task_labels, task_by_key, Export,
+    NnOptions, NnTask, TaskLabels, TaskOptions,
 };
 
 /// Which TotalSegmentator model set to run.
@@ -200,14 +208,30 @@ pub struct OrganHit {
     pub color: [u8; 3],
 }
 
+/// A class of a run that its label map cannot hold, because it overlaps
+/// the others: the `body` task's derived `body` and `skin`.
+pub struct ExtraMask {
+    /// Its label in [`AutosegResult::classes`], past the label map's.
+    pub label: u8,
+    /// 1 inside, 0 outside, `Volume::data` index order.
+    pub mask: Vec<u8>,
+}
+
 /// Output of a segmentation run, whichever family of model ran.
 pub struct AutosegResult {
     /// Class labels per voxel (indices into [`AutosegResult::classes`],
     /// 1-based), `Volume::data` index order.
     pub labels: Vec<u8>,
     pub dims: [usize; 3],
-    /// Classes present, sorted by voxel count descending.
+    /// Classes present, sorted by voxel count descending (the
+    /// [`AutosegResult::extra`] masks among them).
     pub organs: Vec<OrganHit>,
+    /// Classes made from the labels that overlap them (empty for nearly
+    /// every model).
+    pub extra: Vec<ExtraMask>,
+    /// `--statistics` of the classes, when the caller computed them
+    /// ([`stats::of_result`]); empty otherwise.
+    pub statistics: Vec<stats::ClassStats>,
     /// Registry key of the model that ran (`zoo::AutoModel::key`).
     pub model: String,
     /// The model's name as the interface shows it.
@@ -234,6 +258,62 @@ impl AutosegResult {
             self.classes.get(l as usize - 1).copied().unwrap_or("")
         }
     }
+
+    /// The mask of label `l` when it is one of the [`AutosegResult::extra`]
+    /// classes (the others are `labels == l`).
+    pub fn extra_mask(&self, l: u8) -> Option<&[u8]> {
+        self.extra
+            .iter()
+            .find(|e| e.label == l)
+            .map(|e| e.mask.as_slice())
+    }
+}
+
+/// TotalSegmentator's derived masks of the CT `body` task, for a binary
+/// output (`--no_derived_masks` off): `body`, the union of its two classes,
+/// and `skin` ([`post::skin`]), labelled 3 and 4 of
+/// [`total::CLASSES_BODY_DERIVED`].
+pub fn body_derived(volume: &Volume, labels: &[u8]) -> Vec<ExtraMask> {
+    let [nx, ny, nz] = volume.dims;
+    let body: Vec<bool> = labels.iter().map(|&l| l != 0).collect();
+    let skin = post::skin(
+        |v| volume.rescale.value(f64::from(volume.data[v])),
+        &body,
+        [nz, ny, nx],
+    );
+    vec![
+        ExtraMask {
+            label: 3,
+            mask: body.into_iter().map(u8::from).collect(),
+        },
+        ExtraMask {
+            label: 4,
+            mask: skin.into_iter().map(u8::from).collect(),
+        },
+    ]
+}
+
+/// [`OrganHit`]s of extra masks, named from `classes`.
+pub fn extra_hits(
+    extra: &[ExtraMask],
+    spacing: [f64; 3],
+    classes: &'static [&'static str],
+) -> Vec<OrganHit> {
+    let voxel_cm3 = spacing[0] * spacing[1] * spacing[2] / 1000.0;
+    extra
+        .iter()
+        .filter_map(|e| {
+            let n = e.mask.iter().filter(|&&m| m != 0).count() as u64;
+            let name = classes.get(e.label as usize - 1).copied()?;
+            (n > 0).then(|| OrganHit {
+                label: e.label,
+                name,
+                voxels: n,
+                cm3: n as f64 * voxel_cm3,
+                color: classes::color_of(name, e.label),
+            })
+        })
+        .collect()
 }
 
 /// The classes present in `labels`, largest first, with their volumes on a
@@ -274,15 +354,29 @@ pub fn run(
 ) -> Result<AutosegResult> {
     let t_start = std::time::Instant::now();
     let out = run_task_labels(volume, task, opts, root, (0.0, 1.0), progress)?;
-    let organs = organ_hits(&out.labels, volume.spacing, task.classes);
+    let mut organs = organ_hits(&out.labels, volume.spacing, task.classes);
+    // The CT body tasks (`body`, `body_fast`; the MR ones have no rule):
+    // upstream's derived masks.
+    let (classes, extra) = if task.post == task::Post::Body && !opts.task.no_derived_masks {
+        progress.report(1.0, "Making the body and skin masks");
+        let extra = body_derived(volume, &out.labels);
+        let classes: &'static [&'static str] = &total::CLASSES_BODY_DERIVED;
+        organs.extend(extra_hits(&extra, volume.spacing, classes));
+        organs.sort_by_key(|o| std::cmp::Reverse(o.voxels));
+        (classes, extra)
+    } else {
+        (task.classes, Vec::new())
+    };
     progress.report(1.0, "Auto-segmentation finished");
     Ok(AutosegResult {
         labels: out.labels,
         dims: volume.dims,
         organs,
+        extra,
+        statistics: Vec::new(),
         model: task.key.to_string(),
         model_label: task.label.to_string(),
-        classes: task.classes,
+        classes,
         device: out.device,
         elapsed_secs: t_start.elapsed().as_secs_f64(),
         frame_of_reference_uid: volume.frame_of_reference_uid.clone(),

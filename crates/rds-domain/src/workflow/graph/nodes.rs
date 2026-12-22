@@ -873,8 +873,9 @@ fn auto_segment(
     // A model in parts runs only the parts holding an organ asked for.
     let labels: Vec<u8> = wanted.iter().map(|(l, _)| *l).collect();
     let parts = model.parts_holding(&labels);
+    let task = prm.task_options(&model);
     let root = ctx.opts.models_dir.clone();
-    let need = model.download_needed(parts.as_deref(), &root);
+    let need = model.download_needed_with(parts.as_deref(), &task, &root);
     if need > 0 && !ctx.opts.allow_download {
         bail!(
             "the {} weights are not present ({} to download) and downloads are off for this run",
@@ -886,6 +887,7 @@ fn auto_segment(
         device: prm.device.pref(),
         parts,
         export: Default::default(),
+        task,
     };
     let tg263 = prm.tg263;
     let run = move |vol: &crate::volume::Volume, p: &Progress| -> Result<Made> {
@@ -916,7 +918,7 @@ fn auto_segment(
                 .map(|(l, name)| (*l, name.clone(), classes::color_of(r.class_name(*l), *l)))
                 .collect()
         };
-        let segs = Segmentation::from_label_map_many(r.dims, &r.labels, &classes);
+        let segs = Segmentation::from_autoseg(&r, &classes);
         let spacing = vol.spacing;
         let mut made = Made {
             items: Vec::new(),

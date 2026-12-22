@@ -6383,7 +6383,7 @@ dependencies = [
 
 [[package]]
 name = "rds-domain"
-version = "0.12.18"
+version = "0.12.19"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6659,7 +6659,7 @@ dependencies = [
 
 [[package]]
 name = "rust-dicom-station"
-version = "0.12.18"
+version = "0.12.19"
 dependencies = [
  "anyhow",
  "eframe",

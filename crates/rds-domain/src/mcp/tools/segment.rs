@@ -72,10 +72,81 @@ pub struct OrgansArgs {
     /// (Kidney_L, Lung_RUL, VB_T07); the others keep the model's name.
     #[serde(default)]
     pub tg263: bool,
+    /// TotalSegmentator's --roi_subset, for its `total` models: segment
+    /// only these structures (class or TG-263 names). The scan is first cut
+    /// to their region as a coarse model finds it (plus 20 mm) and only the
+    /// sub-models that predict them run - faster than `keep`, which filters
+    /// afterwards; the borders can differ slightly from a whole-scan run.
+    #[serde(default)]
+    pub roi_subset: Vec<String>,
+    /// --robust_crop (with roi_subset, --roi_subset_robust): crops are found
+    /// with the 3 mm model instead of the 6 mm one - slower, fewer cut-off
+    /// structures.
+    #[serde(default)]
+    pub robust_crop: bool,
+    /// --body_seg: a CT model with no crop of its own runs on the body's
+    /// region only (plus 3 mm), as the 6 mm body model finds it.
+    #[serde(default)]
+    pub body_seg: bool,
+    /// --remove_small_blobs: pieces of a structure of at most this many mm³
+    /// are removed (TotalSegmentator's default is 200).
+    #[serde(default)]
+    pub remove_small_blobs_mm3: Option<f64>,
+    /// The CT body models' derived `body` (trunk and extremities) and
+    /// `skin`; on by default (--no_derived_masks turns them off).
+    #[serde(default = "default_true")]
+    pub derived_masks: bool,
+    /// --statistics: each structure's volume (mm³) and mean value inside it,
+    /// as TotalSegmentator's statistics.json; a structure within three
+    /// voxels of the image's edge gets zeros (possibly incomplete) unless
+    /// stats_include_incomplete.
+    #[serde(default)]
+    pub statistics: bool,
+    /// `mean` (default) or `median` value per structure.
+    #[serde(default)]
+    pub stats_aggregation: Option<String>,
+    #[serde(default)]
+    pub stats_include_incomplete: bool,
+    /// Add the voxel count, standard deviation, minimum, maximum, centroid
+    /// and bounding box (voxel indices of the series) per structure.
+    #[serde(default)]
+    pub statistics_extra: bool,
 }
 
 fn default_variant() -> String {
     "fast".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// TotalSegmentator's run options of `a`, its ROI subset resolved to the
+/// model's class names.
+fn task_options(a: &OrgansArgs, model: &AutoModel) -> Result<crate::autoseg::TaskOptions> {
+    let roi_subset = if a.roi_subset.is_empty() {
+        Vec::new()
+    } else {
+        if !model.takes_roi_subset() {
+            bail!(
+                "roi_subset works with the TotalSegmentator `total` models only, not {}",
+                model.key()
+            );
+        }
+        crate::workflow::totalseg::resolve_classes(model, &a.roi_subset)?
+    };
+    if a.remove_small_blobs_mm3
+        .is_some_and(|v| v.is_nan() || v < 0.0)
+    {
+        bail!("remove_small_blobs_mm3 must be a volume of 0 mm³ or more");
+    }
+    Ok(crate::autoseg::TaskOptions {
+        roi_subset,
+        robust_crop: a.robust_crop,
+        body_seg: a.body_seg,
+        remove_small_blobs_mm3: a.remove_small_blobs_mm3,
+        no_derived_masks: !a.derived_masks,
+    })
 }
 
 /// The model `a` names.
@@ -113,10 +184,16 @@ pub fn segment_organs(core: &mut Core, a: OrgansArgs, p: &Progress) -> Result<Va
         }
         Some(on)
     };
+    let task = task_options(&a, &model)?;
+    let aggregation = match a.stats_aggregation.as_deref() {
+        None => crate::autoseg::stats::Aggregation::Mean,
+        Some(s) => crate::autoseg::stats::Aggregation::from_key(s)
+            .ok_or_else(|| anyhow::anyhow!("stats_aggregation is mean or median, not '{s}'"))?,
+    };
     let root = models_root(core);
     refuse_download(
         core,
-        model.download_needed(parts.as_deref(), &root),
+        model.download_needed_with(parts.as_deref(), &task, &root),
         model.label(),
     )?;
     let ds = core.session.dataset(&a.dataset)?;
@@ -130,15 +207,31 @@ pub fn segment_organs(core: &mut Core, a: OrgansArgs, p: &Progress) -> Result<Va
         )?;
     }
     let volume = core.session.volume(&a.dataset, series, p)?;
+    let roi = task.roi_subset.clone();
     let opts = zoo::RunOptions {
         device: core.session.config.device_pref(),
         parts,
         export: Default::default(),
+        task,
     };
     let result = model.run(&volume, &opts, &root, p)?;
     if result.organs.is_empty() {
         bail!("no structures were found in this volume");
     }
+    let statistics = a.statistics.then(|| {
+        let s = crate::workflow::totalseg::statistics(
+            &result,
+            &volume,
+            &roi,
+            &crate::autoseg::stats::StatsOptions {
+                aggregation,
+                exclude_at_border: !a.stats_include_incomplete,
+                normalized: false,
+                extra: a.statistics_extra,
+            },
+        );
+        crate::workflow::totalseg::statistics_values(&s)
+    });
     let keep_lower: Vec<String> = a.keep.iter().map(|k| k.to_lowercase()).collect();
     let named = |o: &crate::autoseg::OrganHit| -> String {
         if a.tg263 {
@@ -168,11 +261,7 @@ pub fn segment_organs(core: &mut Core, a: OrgansArgs, p: &Progress) -> Result<Va
                 .join(", ")
         );
     }
-    let made = crate::segmentation::Segmentation::from_label_map_many(
-        result.dims,
-        &result.labels,
-        &classes,
-    );
+    let made = crate::segmentation::Segmentation::from_autoseg(&result, &classes);
     let grid = volume.grid();
     let spacing = volume.spacing;
     let organs: Vec<Value> = made
@@ -193,7 +282,7 @@ pub fn segment_organs(core: &mut Core, a: OrgansArgs, p: &Progress) -> Result<Va
             clean_text(&modality)
         ));
     }
-    Ok(json!({
+    let mut out = json!({
         "dataset": a.dataset,
         "series": series + 1,
         "set": clean_text(&set),
@@ -204,7 +293,12 @@ pub fn segment_organs(core: &mut Core, a: OrgansArgs, p: &Progress) -> Result<Va
         "elapsed_s": (result.elapsed_secs * 10.0).round() / 10.0,
         "structures": organs,
         "notes": notes,
-    }))
+    });
+    if let Some(s) = statistics {
+        out["statistics"] = json!(s);
+        out["statistics_unit"] = json!({ "volume": "mm3", "intensity": aggregation.key() });
+    }
+    Ok(out)
 }
 
 /// Every automatic model, with what it needs.
@@ -296,6 +390,105 @@ pub fn segment_body(core: &mut Core, a: BodyArgs, p: &Progress) -> Result<Value>
         "pieces": r.pieces.iter().map(|x| round2(x.cm3)).collect::<Vec<_>>(),
         "removed_voxels": r.removed_voxels,
     }))
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelClassesArgs {
+    /// Model keys (from list_models) whose class tables to return.
+    pub models: Vec<String>,
+    /// Structure names (a class name or its TG-263 name, any case): the
+    /// models that segment each, with the class's label there.
+    pub structures: Vec<String>,
+}
+
+/// `model_classes`: TotalSegmentator's `totalseg_info --classes` and its
+/// MCP server's `get_class_options`, over every model of the registry.
+/// Nothing is run or downloaded.
+pub fn model_classes(_core: &mut Core, a: ModelClassesArgs, _: &Progress) -> Result<Value> {
+    if a.models.is_empty() && a.structures.is_empty() {
+        bail!("name models (keys from list_models) or structures to look up");
+    }
+    let mut models = Vec::new();
+    for k in &a.models {
+        let m = AutoModel::from_key(k)
+            .ok_or_else(|| anyhow::anyhow!("unknown model '{k}'; list_models names every model"))?;
+        models.push(json!({
+            "key": m.key(),
+            "label": m.label(),
+            "modality": m.modality().label(),
+            "parts": m.part_names(),
+            "takes_roi_subset": m.takes_roi_subset(),
+            "classes": crate::workflow::totalseg::class_table(&m),
+        }));
+    }
+    let structures: Vec<Value> = a
+        .structures
+        .iter()
+        .map(|s| {
+            let hits: Vec<Value> = crate::workflow::totalseg::models_with(s)
+                .into_iter()
+                .map(|(m, l, c)| {
+                    json!({
+                        "model": m.key(),
+                        "class": c,
+                        "label": l,
+                        "modality": m.modality().label(),
+                        "licence": m.licence().name(),
+                    })
+                })
+                .collect();
+            json!({ "structure": clean_text(s), "models": hits })
+        })
+        .collect();
+    Ok(json!({ "models": models, "structures": structures }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModalityArgs {
+    pub dataset: String,
+    /// 1-based series number; the dataset's current series by default.
+    #[serde(default)]
+    pub series: Option<u32>,
+    /// `values` (default): from the image's mean, spread and range, right
+    /// when the values are the scanner's; `structures`: from normalized
+    /// values inside 16 structures the MR total model finds, for images
+    /// whose values were rescaled (126 MB of weights).
+    #[serde(default)]
+    pub method: Option<String>,
+}
+
+/// `estimate_modality`: TotalSegmentator's `totalseg_get_modality` on one
+/// series, beside the header's Modality.
+pub fn estimate_modality(core: &mut Core, a: ModalityArgs, p: &Progress) -> Result<Value> {
+    use crate::autoseg::modality::Method;
+    let method = match a.method.as_deref() {
+        None => Method::Values,
+        Some(m) => Method::from_key(m)
+            .ok_or_else(|| anyhow::anyhow!("method is values or structures, not '{m}'"))?,
+    };
+    let dir = models_root(core);
+    refuse_download(
+        core,
+        crate::workflow::totalseg::modality_download_needed(&dir, method),
+        "modality classifier",
+    )?;
+    let ds = core.session.dataset(&a.dataset)?;
+    let series = core.session.series_index(ds, a.series)?;
+    let header = ds.study.series[series].modality.clone();
+    let volume = core.session.volume(&a.dataset, series, p)?;
+    let e = crate::workflow::totalseg::estimate_modality(
+        &volume,
+        method,
+        core.session.config.device_pref(),
+        &dir,
+        p,
+    )?;
+    let mut v = crate::workflow::totalseg::modality_json(&e, &clean_text(&header));
+    v["dataset"] = json!(a.dataset);
+    v["series"] = json!(series + 1);
+    Ok(v)
 }
 
 #[derive(Deserialize, JsonSchema)]

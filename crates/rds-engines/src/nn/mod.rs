@@ -34,3 +34,4 @@ pub mod pickle;
 pub mod pyobj;
 pub mod remote_zip;
 pub mod tensor;
+pub mod ubjson;

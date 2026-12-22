@@ -238,11 +238,14 @@ See [Building from source](#building-from-source) below.
 * **Body contour** - the EXTERNAL structure without the couch, the chair or
   the mask, on CT and MR, classically or guided by TotalSegmentator's body
   network.
-* **Auto-segmentation** - 90 automatic models behind one model list, all
+* **Auto-segmentation** - 93 automatic models behind one model list, all
   rebuilt natively: TotalSegmentator v2 and v3 (117 structures on CT), its
-  MR model, 26 task models (lung vessels and nodules, liver segments,
-  head and neck, vertebrae, teeth...) and its 17 licensed ones (heart
+  MR model, 28 task models (lung vessels and nodules, liver segments,
+  head and neck, vertebrae, teeth...) and its 18 licensed ones (heart
   chambers, coronary arteries, tissue types... with your licence number),
+  with TotalSegmentator's own options (a ROI subset cropped to its region,
+  robust and body crops, small pieces removed, the body and skin masks) and
+  tools (its `statistics.json`, the CT-or-MR classifier, class look-up),
   the nnU-Net v1 tumour and organ models (MSD liver, lung, pancreas,
   colon, KiTS, BTCV, SegTHOR), MRSegmentator, lungmask, MONAI's whole-body
   SegResNet, CT-FM, VISTA-3D and NV-Segment-CTMR, plus nnU-Net v2 model
