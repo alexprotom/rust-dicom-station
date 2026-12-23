@@ -14,8 +14,8 @@
 //! recommended TotalSegmentator model, every open-licence model, every
 //! model) and a list to pick from, each row with its licence; the command
 //! line takes the same sets or model keys. Non-commercial weights are
-//! fetched only when chosen, never redistributed; SegVol's and MedSAM2's
-//! are not offered at all (see `offered`). The licensed
+//! fetched only when chosen, never redistributed; SegVol's, MedSAM2's and
+//! MONAI-Physio's are not offered at all (see `offered`). The licensed
 //! TotalSegmentator models need the user's licence number, read from the
 //! viewer's own settings file of the user running the setup (which the
 //! window writes it to when typed there); without one they are skipped.
@@ -79,17 +79,22 @@ mod imp {
         }
     }
 
-    /// What the setup offers: the inventory without SegVol and MedSAM2.
+    /// What the setup offers: the inventory without SegVol, MedSAM2 and
+    /// MONAI-Physio's lung motion.
     ///
     /// Their weights are fetched by the viewer alone, at the user's request
-    /// from the section that runs them: SegVol's carry no licence
-    /// declaration at all, MedSAM2's are for research and education only
-    /// (docs/segvol.md, docs/medsam2.md). A key of theirs given on the
-    /// command line is refused as unknown.
+    /// from the section that runs them: SegVol's and MONAI-Physio's carry
+    /// no licence declaration at all, MedSAM2's are for research and
+    /// education only (docs/segvol.md, docs/breathing-motion.md,
+    /// docs/medsam2.md). A key of theirs given on the command line is
+    /// refused as unknown.
     fn offered() -> Vec<ModelAsset> {
         m::inventory()
             .into_iter()
-            .filter(|a| !matches!(a.engine, m::Engine::SegVol | m::Engine::MedSam2))
+            .filter(|a| {
+                use m::Engine::{LungMotion, MedSam2, SegVol};
+                !matches!(a.engine, SegVol | MedSam2 | LungMotion)
+            })
             .collect()
     }
 

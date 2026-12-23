@@ -55,12 +55,35 @@ fn content_range(v: &str) -> Option<(u64, Option<u64>)> {
 
 impl HttpRange {
     /// Open `url`, or `Ok(None)` when its server sends whole files only.
+    ///
+    /// The end of the file is asked for as "the last bytes", which needs no
+    /// length. Azure's blob storage, where GitHub keeps the assets of a
+    /// release, answers that form with an error (501) but serves a range
+    /// from a given byte, so a refusal is followed by a request for the
+    /// first byte, whose answer says how long the file is.
     pub fn open(agent: &ureq::Agent, url: &str) -> Result<Option<HttpRange>> {
-        let resp = agent
-            .get(url)
-            .set("Range", &format!("bytes=-{TAIL}"))
-            .call()
-            .with_context(|| format!("open {url}"))?;
+        let get = |range: String| {
+            let r = agent.get(url).set("Range", &range).call();
+            r.map_err(Box::new)
+        };
+        let mut requests = 1;
+        let resp = match get(format!("bytes=-{TAIL}")) {
+            Err(e) if matches!(*e, ureq::Error::Status(400 | 416 | 501, _)) => {
+                requests = 3;
+                let first = get("bytes=0-0".into()).with_context(|| format!("open {url}"))?;
+                let Some((0, Some(len))) = first.header("Content-Range").and_then(content_range)
+                else {
+                    return Ok(None);
+                };
+                get(format!(
+                    "bytes={}-{}",
+                    len.saturating_sub(TAIL),
+                    len.max(1) - 1
+                ))
+            }
+            other => other,
+        }
+        .with_context(|| format!("open {url}"))?;
         if resp.status() != 206 {
             return Ok(None);
         }
@@ -84,7 +107,7 @@ impl HttpRange {
             tail,
             stream: None,
             chunk: FIRST_CHUNK,
-            requests: 1,
+            requests,
         }))
     }
 
@@ -449,6 +472,12 @@ pub(crate) mod tests {
     /// answers with the bytes, honouring `Range` when `ranges` is set.
     /// Returns the URL and the count of body bytes sent.
     pub(crate) fn serve(bytes: Vec<u8>, ranges: bool) -> (String, Arc<AtomicU64>) {
+        serve_as(bytes, ranges, true)
+    }
+
+    /// [`serve`], with ranges of "the last bytes" refused (501, as Azure's
+    /// blob storage does) unless `suffix`.
+    fn serve_as(bytes: Vec<u8>, ranges: bool, suffix: bool) -> (String, Arc<AtomicU64>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let sent = Arc::new(AtomicU64::new(0));
@@ -483,6 +512,13 @@ pub(crate) mod tests {
                             }
                         }
                         let n = data.len() as u64;
+                        if !suffix && range.as_deref().is_some_and(|r| r.starts_with("bytes=-")) {
+                            let no = "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\n\r\n";
+                            if conn.write_all(no.as_bytes()).is_err() {
+                                return;
+                            }
+                            continue;
+                        }
                         let span = range.filter(|_| ranges).and_then(|r| {
                             let r = r.strip_prefix("bytes=")?;
                             let (a, b) = r.split_once('-')?;
@@ -580,6 +616,21 @@ pub(crate) mod tests {
                 },
             ])
         }
+    }
+
+    #[test]
+    fn a_server_without_suffix_ranges_is_asked_by_offset() {
+        let (zip_bytes, _) = sample_zip();
+        let (url, sent) = serve_as(zip_bytes, true, false);
+        let dir = std::env::temp_dir().join("rds_remote_zip_no_suffix");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pick = pick_two(&dir);
+        let ranged = fetch_members(&url, 0, &dir.join("scratch"), "test", &pick, &Quiet).unwrap();
+        assert!(ranged);
+        assert_eq!(std::fs::read(dir.join("plans.txt")).unwrap(), b"the plans");
+        assert!(sent.load(Ordering::Relaxed) < 2_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

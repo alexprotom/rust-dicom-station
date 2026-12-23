@@ -162,7 +162,7 @@ fn default_app(modality: &str) -> App {
 
 impl ViewerApp {
     /// The names of the volume structures of a workspace's active set.
-    fn active_roi_names(&self, slot: usize) -> Vec<String> {
+    pub(super) fn active_roi_names(&self, slot: usize) -> Vec<String> {
         let s = &self.slots[slot];
         s.study
             .as_ref()

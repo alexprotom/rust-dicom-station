@@ -31,18 +31,24 @@
 //! modality (`CT_BODY`, `MRI_BODY`, `MRI_BRAIN`, the last for
 //! skull-stripped T1 only). Its labels are numbered in the order of the
 //! classes asked for, so the 345 ids fit an 8-bit label map.
+//!
+//! The class head runs [`HEAD_CLASSES`] classes at a time, each piece read
+//! back before the next is computed ([`Vista3dNet::window_classes`]): the
+//! logits of 117 classes over a 192 x 192 x 128 window are 2.2 GB, more
+//! than a graphics card gives one buffer.
 
 use anyhow::{bail, Result};
 use burn::tensor::activation::{gelu, leaky_relu};
 use burn::tensor::backend::Backend;
 use burn::tensor::Tensor;
+use std::borrow::Cow;
 use std::path::Path;
 
-use crate::autoseg::infer::{self, Fill, InferHooks, WindowPlan};
+use crate::autoseg::infer::{self, ClassSink, Fill, InferHooks, WindowPlan};
 use crate::autoseg::{organ_hits, AutosegResult};
 use crate::medsam2::ops;
 use crate::nn::cache::{self, RemoteFile};
-use crate::nn::device::DevicePref;
+use crate::nn::device::{self, DevicePref, GpuContext};
 use crate::nn::fastconv::{self, Activation};
 use crate::nn::params::Params;
 use crate::progress::{Progress, ProgressSink, CANCELLED};
@@ -796,6 +802,11 @@ impl<B: Backend> ResBlock<B> {
     }
 }
 
+/// Classes whose logits are computed and read back at once: a third of the
+/// 48-channel feature map they are computed from, so the head never needs
+/// a larger buffer than the network before it.
+pub const HEAD_CLASSES: usize = 16;
+
 /// The automatic half of `vista3d132`.
 pub struct Vista3dNet<B: Backend> {
     encoder: SegResNetDs<B>,
@@ -898,16 +909,41 @@ impl<B: Backend> Vista3dNet<B> {
 
     /// One window `[p0, p1, p2]` → `[1 + k, p0, p1, p2]`: a zero
     /// background logit, then each prompted class's.
-    pub fn window(&self, patch: &[f32], p: [usize; 3]) -> Vec<f32> {
+    pub fn window(&self, patch: &[f32], p: [usize; 3]) -> Result<Vec<f32>> {
+        let k = self.embed.dims()[0];
+        let mut out = Vec::with_capacity((1 + k) * p[0] * p[1] * p[2]);
+        self.window_classes(patch, p, HEAD_CLASSES, &mut |_, piece| {
+            out.extend_from_slice(&piece);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// [`window`](Self::window), the logits handed to `sink` in pieces, in
+    /// class order: the background, then `group` classes at a time. Only
+    /// one piece exists at a time, on the device and here.
+    pub fn window_classes(
+        &self,
+        patch: &[f32],
+        p: [usize; 3],
+        group: usize,
+        sink: &mut ClassSink<'_>,
+    ) -> Result<()> {
         let x = ops::from_slice::<B, 5>(patch, [1, 1, p[0], p[1], p[2]], &self.device);
         let mut f = self.encoder.forward_auto(x);
         for b in &self.post {
             f = b.apply(f);
         }
         let n = p[0] * p[1] * p[2];
-        let logits = self.embed.clone().matmul(f.reshape([self.width, n]));
-        let zero = Tensor::<B, 2>::zeros([1, n], &self.device);
-        ops::to_vec(Tensor::cat(vec![zero, logits], 0))
+        let f = f.reshape([self.width, n]);
+        let k = self.embed.dims()[0];
+        sink(0, Cow::Owned(vec![0.0; n]))?;
+        for c0 in (0..k).step_by(group) {
+            let embed = self.embed.clone().narrow(0, c0, group.min(k - c0));
+            let logits = ops::to_vec(embed.matmul(f.clone()));
+            sink(1 + c0, Cow::Owned(logits))?;
+        }
+        Ok(())
     }
 }
 
@@ -919,7 +955,11 @@ struct Hooks<'a, B: Backend> {
 
 impl<B: Backend> InferHooks for Hooks<'_, B> {
     fn forward(&self, patch: &[f32]) -> Result<Vec<f32>> {
-        Ok(self.net.window(patch, self.patch))
+        self.net.window(patch, self.patch)
+    }
+    fn forward_classes(&self, patch: &[f32], sink: &mut ClassSink<'_>) -> Result<()> {
+        self.net
+            .window_classes(patch, self.patch, HEAD_CLASSES, sink)
     }
     fn tile_done(&self, done: usize, total: usize) -> bool {
         self.progress.report(
@@ -1170,7 +1210,7 @@ impl Prepared {
 pub fn run(
     volume: &Volume,
     which: Vista3d,
-    device: DevicePref,
+    pref: DevicePref,
     root: &Path,
     progress: &Progress,
 ) -> Result<AutosegResult> {
@@ -1198,14 +1238,12 @@ pub fn run(
     progress.set("Choosing the compute device");
     let prompts = which.prompts();
     let patch = which.patch();
-    let gpu = device.resolve()?;
-    let (data, dims) = (&prep.data, prep.dims);
-    let (idx, device_desc) = match gpu {
-        #[cfg(feature = "gpu")]
-        Some(ctx) => {
-            let desc = ctx.describe();
-            progress.set_device(&desc);
-            let l = crate::nn::device::guarded(|| {
+    let gpu = pref.resolve()?;
+    let run_on = |gpu: Option<&GpuContext>| -> Result<Vec<u8>> {
+        let (data, dims) = (&prep.data, prep.dims);
+        match gpu {
+            #[cfg(feature = "gpu")]
+            Some(ctx) => device::guarded(|| {
                 windows::<crate::medsam2::engine::Gpu>(
                     &params,
                     &prompts,
@@ -1215,20 +1253,35 @@ pub fn run(
                     dims,
                     progress,
                 )
-            })?;
-            (l, desc)
+            }),
+            #[cfg(not(feature = "gpu"))]
+            Some(ctx) => ctx.unreachable(),
+            None => windows::<crate::medsam2::engine::Cpu>(
+                &params,
+                &prompts,
+                patch,
+                &Default::default(),
+                data,
+                dims,
+                progress,
+            ),
         }
-        #[cfg(not(feature = "gpu"))]
-        Some(ctx) => ctx.unreachable(),
-        None => {
-            let desc = crate::nn::device::describe_cpu();
+    };
+    let desc = gpu
+        .as_ref()
+        .map_or_else(device::describe_cpu, GpuContext::describe);
+    progress.set_device(&desc);
+    let (idx, device_desc) = match run_on(gpu.as_ref()) {
+        // The GPU had not the room: under `Auto` the run starts over on the
+        // CPU rather than end.
+        Err(e) if gpu.is_some() && pref == DevicePref::Auto && device::is_out_of_memory(&e) => {
+            eprintln!("{}: {e:#}; going on on the CPU", which.label());
+            device::memory::release_all();
+            let desc = format!("{}; the GPU ran out of memory", device::describe_cpu());
             progress.set_device(&desc);
-            let dev = Default::default();
-            let l = windows::<crate::medsam2::engine::Cpu>(
-                &params, &prompts, patch, &dev, data, dims, progress,
-            )?;
-            (l, desc)
+            (run_on(None)?, desc)
         }
+        r => (r?, desc),
     };
 
     // ---- back onto the scan ----------------------------------------------------
@@ -1329,12 +1382,47 @@ mod tests {
         let net = Vista3dNet::<B>::load_with(&weights, &prompts, &[1, 1, 1, 1, 1], &dev).unwrap();
         let x = io.get("__input", &[1, 1, 32, 32, 16]).unwrap();
         let want = io.get("__output", &[1, 2, 32, 32, 16]).unwrap();
-        let got = net.window(x, [32, 32, 16]);
+        let got = net.window(x, [32, 32, 16]).unwrap();
         // The engine prepends the zero background logit.
         let n = 32 * 32 * 16;
         assert!(got[..n].iter().all(|v| *v == 0.0));
         let w = crate::unet2d::net::tests::worst(&got[n..], want);
         assert!(w < 1e-4, "relative error {w:e}");
+    }
+
+    /// The class head in pieces gives the logits it gives in one, bit for
+    /// bit, and no piece holds more than its share of classes.
+    #[test]
+    fn grouped_logits_are_the_ungrouped_ones() {
+        type B = burn::backend::NdArray;
+        let io = crate::unet2d::net::tests::fixture("vista");
+        let weights = crate::unet2d::net::tests::fixture("vista.network");
+        let dev = Default::default();
+        let prompts = Vista3d::CtmrCt.prompts();
+        let k = prompts.len();
+        let net = Vista3dNet::<B>::load_with(&weights, &prompts, &[1, 1, 1, 1, 1], &dev).unwrap();
+        let x = io.get("__input", &[1, 1, 32, 32, 16]).unwrap();
+        let p = [32, 32, 16];
+        let n = 32 * 32 * 16;
+        let run = |group: usize| -> Vec<u32> {
+            let mut out: Vec<u32> = Vec::new();
+            net.window_classes(x, p, group, &mut |c0, piece| {
+                assert_eq!(c0 * n, out.len(), "pieces come in class order");
+                assert!(piece.len() <= group * n);
+                out.extend(piece.iter().map(|v| v.to_bits()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(out.len(), (1 + k) * n);
+            out
+        };
+        let whole = run(k);
+        assert!(whole[n..].iter().any(|v| f32::from_bits(*v) != 0.0));
+        for group in [1, 5, HEAD_CLASSES] {
+            assert!(run(group) == whole, "{group} classes at a time");
+        }
+        let window = net.window(x, p).unwrap();
+        assert!(window.iter().map(|v| v.to_bits()).eq(whole));
     }
 
     #[test]

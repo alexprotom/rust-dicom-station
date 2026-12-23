@@ -44,6 +44,7 @@ use burn::tensor::{Tensor, TensorData};
 
 use super::net::{ConvBlock, Skip, Stage, UNet};
 use crate::nn::device::{guarded, GpuContext};
+use crate::nn::fastconv::{conv3d_gemm, gemm_conv};
 
 type B = Wgpu;
 
@@ -434,7 +435,10 @@ impl GpuNet {
 /// Conv → InstanceNorm3d, without the activation.
 fn conv_norm(blk: &GBlock, x: Tensor<B, 5>) -> Tensor<B, 5> {
     let y = match &blk.w {
-        ConvW::Gemm(wt) => conv3d_gemm(x, wt, &blk.b, blk.kernel, blk.stride),
+        ConvW::Gemm(wt) => {
+            let pad = blk.kernel.map(|k| (k / 2, k / 2));
+            conv3d_gemm(x, wt, Some(&blk.b), blk.kernel, blk.stride, pad)
+        }
         ConvW::Direct(w) => {
             let pad = [blk.kernel[0] / 2, blk.kernel[1] / 2, blk.kernel[2] / 2];
             conv3d(
@@ -446,93 +450,6 @@ fn conv_norm(blk: &GBlock, x: Tensor<B, 5>) -> Tensor<B, 5> {
         }
     };
     instance_norm(y, &blk.gamma, &blk.beta)
-}
-
-/// Whether the convolutions and transposed convolutions go through
-/// [`conv3d_gemm`] and [`conv_transpose_gemm`] (the default) rather than
-/// burn's own kernels, which `RDS_GPU_CONV=direct` asks for: on the WGSL
-/// compiler burn has only its direct convolution (the implicit-GEMM kernels
-/// need cooperative-matrix instructions WGSL does not have), and that runs
-/// at under a tenth of what the matmul does on the same card. Both sum the
-/// same products in another order, so the logits differ in the last bits;
-/// kept for comparing the two.
-pub fn gemm_conv() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RDS_GPU_CONV").map_or(true, |v| v != "direct"))
-}
-
-/// Floats of im2col one chunk of output slices builds at most (256 MB;
-/// the taps cut out for it and the matmul's output come on top, so a few
-/// hundred megabytes in all): a few slices of a full-resolution layer at a
-/// time, so the memory a window needs on the device grows by a bounded
-/// amount, not by the layer's whole `taps x` copy of its input.
-const GEMM_COL_FLOATS: usize = 64 << 20;
-
-/// A convolution with `kernel / 2` padding and any stride as im2col and a
-/// matmul. For a few output slices at a time the taps of the zero-padded
-/// input are cut out (stepped by the stride) and stacked into the columns
-/// `[voxels, cin * taps]`, in the order of the weights' own flattening
-/// (`[cout, cin, kd, kh, kw]` is `[cout, cin * taps]`), and multiplied by
-/// the weights transposed, `wt` = `[cin * taps, cout]`; the products,
-/// `[voxels, cout]`, are turned back to channels first and the chunks
-/// joined along the depth. Voxels as rows is the orientation burn's tiled
-/// matmul runs fastest in here (a tenth faster than `[cout, voxels]`).
-fn conv3d_gemm(
-    x: Tensor<B, 5>,
-    wt: &Tensor<B, 2>,
-    b: &Tensor<B, 1>,
-    kernel: [usize; 3],
-    stride: [usize; 3],
-) -> Tensor<B, 5> {
-    use burn::tensor::ops::PadMode;
-    use burn::tensor::Slice;
-    let [_, cin, d, h, w] = x.dims();
-    let [k, cout] = wt.dims();
-    let p: [usize; 3] = std::array::from_fn(|a| kernel[a] / 2);
-    let out_len = |len: usize, a: usize| (len + 2 * p[a] - kernel[a]) / stride[a] + 1;
-    let (od, oh, ow) = (out_len(d, 0), out_len(h, 1), out_len(w, 2));
-    let bias: Tensor<B, 2> = b.clone().reshape([1, cout]);
-    let xp: Tensor<B, 4> = x.reshape([cin, d, h, w]).pad(
-        [(p[0], p[0]), (p[1], p[1]), (p[2], p[2])],
-        PadMode::Constant(0.0),
-    );
-    let plane = oh * ow;
-    let cz = (GEMM_COL_FLOATS / (k * plane).max(1)).clamp(1, od);
-    // `n` positions from `start`, `step` apart.
-    let span = |start: usize, n: usize, step: usize| {
-        Slice::new(
-            start as isize,
-            Some((start + (n - 1) * step + 1) as isize),
-            step as isize,
-        )
-    };
-    let mut outs = Vec::with_capacity(od.div_ceil(cz));
-    for z0 in (0..od).step_by(cz) {
-        let n = cz.min(od - z0);
-        let mut taps: Vec<Tensor<B, 2>> = Vec::with_capacity(kernel.iter().product());
-        for kz in 0..kernel[0] {
-            for ky in 0..kernel[1] {
-                for kx in 0..kernel[2] {
-                    taps.push(
-                        xp.clone()
-                            .slice([
-                                Slice::new(0, Some(cin as isize), 1),
-                                span(z0 * stride[0] + kz, n, stride[0]),
-                                span(ky, oh, stride[1]),
-                                span(kx, ow, stride[2]),
-                            ])
-                            .reshape([cin, n * plane]),
-                    );
-                }
-            }
-        }
-        // [cin, taps, voxels] → [cin * taps, voxels] → [voxels, cin * taps]
-        let col: Tensor<B, 3> = Tensor::stack(taps, 1);
-        let col = col.reshape([k, n * plane]).transpose();
-        let y = col.matmul(wt.clone()) + bias.clone();
-        outs.push(y.transpose().reshape([cout, n, oh, ow]));
-    }
-    Tensor::cat(outs, 1).reshape([1, cout, od, oh, ow])
 }
 
 /// A transposed convolution with kernel = stride (nnU-Net's upsampling) as

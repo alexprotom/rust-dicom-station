@@ -240,6 +240,7 @@ pub enum Kind {
     Drr,
     SynthesizeCt,
     EvaluateSct,
+    PredictBreathing,
     BodyEstimate,
     Posture,
     PredictPosture,
@@ -247,7 +248,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 35] = [
+    pub const ALL: [Kind; 36] = [
         Kind::LoadFolder,
         Kind::LoadFolders,
         Kind::LoadFromArchive,
@@ -279,6 +280,7 @@ impl Kind {
         Kind::Drr,
         Kind::SynthesizeCt,
         Kind::EvaluateSct,
+        Kind::PredictBreathing,
         Kind::BodyEstimate,
         Kind::Posture,
         Kind::PredictPosture,
@@ -587,6 +589,17 @@ impl Kind {
                 ends_a_branch: false,
                 writes: true,
             },
+            Kind::PredictBreathing => &KindInfo {
+                name: "Predicted breathing",
+                glyph: "🎞",
+                category: Category::Image,
+                blurb: "Ten phases of a breath predicted from one chest CT (MONAI-Physio's \
+                        lung motion model), written as CT series of the same study and \
+                        grouped as a 4D group, the CT's structures carried onto each. The \
+                        average breathing of other patients, not a measurement of this one.",
+                ends_a_branch: false,
+                writes: true,
+            },
             Kind::EvaluateSct => &KindInfo {
                 name: "Evaluate synthetic CT",
                 glyph: "⚖",
@@ -768,6 +781,14 @@ impl Kind {
                     "Image",
                     &[T::Image],
                     "the MR or CBCT series to synthesize a CT from",
+                )];
+                P
+            }
+            Kind::PredictBreathing => {
+                const P: &[PortSpec] = &[PortSpec::one(
+                    "Image",
+                    &[T::Image],
+                    "the chest CT, and the structures drawn on it",
                 )];
                 P
             }
@@ -1095,6 +1116,17 @@ impl Kind {
                 ];
                 P
             }
+            Kind::PredictBreathing => {
+                const P: &[OutSpec] = &[
+                    out("Phases", T::Group, "the predicted phases, a new 4D group"),
+                    out(
+                        "Report",
+                        T::Report,
+                        "how far what moves, and how the model fits",
+                    ),
+                ];
+                P
+            }
             Kind::EvaluateSct => {
                 const P: &[OutSpec] = &[out(
                     "Report",
@@ -1270,6 +1302,7 @@ impl Kind {
             Kind::Drr => Op::Drr(Default::default()),
             Kind::SynthesizeCt => Op::SynthesizeCt(Default::default()),
             Kind::EvaluateSct => Op::EvaluateSct(Default::default()),
+            Kind::PredictBreathing => Op::PredictBreathing(Default::default()),
             Kind::BodyEstimate => Op::BodyEstimate(Default::default()),
             Kind::Posture => Op::Posture(Default::default()),
             Kind::PredictPosture => Op::PredictPosture(Default::default()),
@@ -1324,6 +1357,7 @@ pub enum Op {
     Drr(Drr),
     SynthesizeCt(SynthesizeCt),
     EvaluateSct(EvaluateSct),
+    PredictBreathing(PredictBreathing),
     BodyEstimate(BodyEstimate),
     Posture(Posture),
     PredictPosture(PredictPosture),
@@ -1364,6 +1398,7 @@ impl Op {
             Op::Drr(_) => Kind::Drr,
             Op::SynthesizeCt(_) => Kind::SynthesizeCt,
             Op::EvaluateSct(_) => Kind::EvaluateSct,
+            Op::PredictBreathing(_) => Kind::PredictBreathing,
             Op::BodyEstimate(_) => Kind::BodyEstimate,
             Op::Posture(_) => Kind::Posture,
             Op::PredictPosture(_) => Kind::PredictPosture,
@@ -1726,6 +1761,18 @@ impl Op {
                     p.mask.trim()
                 ),
             ],
+            Op::PredictBreathing(p) => {
+                let mut v = vec![format!(
+                    "from the {}% phase, lobes: {}",
+                    p.source_phase,
+                    p.lobes.trim()
+                )];
+                let moves = split_names(&p.moves_with_lungs);
+                if !moves.is_empty() {
+                    v.push(format!("moving with the lungs: {}", moves.join(", ")));
+                }
+                v
+            }
             Op::EvaluateSct(p) => {
                 let mut v = vec!["MAE, ME, PSNR, SSIM".to_string()];
                 let extra: Vec<&str> = [
@@ -1918,6 +1965,17 @@ impl Op {
                     if crate::dvh::Metric::parse(&m).is_none() {
                         v.push(format!("'{m}' is not a metric (D95%, D2cc, V20Gy, Dmean)"));
                     }
+                }
+            }
+            Op::PredictBreathing(p) => {
+                if crate::breathing::LobeModel::from_key(&p.lobes).is_none() {
+                    v.push(format!(
+                        "'{}' is no source of the lobes (total, fast, structures)",
+                        p.lobes.trim()
+                    ));
+                }
+                if !(0.0..=100.0).contains(&p.source_phase) {
+                    v.push("the CT's phase is a percentage from 0 to 100".into());
                 }
             }
             Op::SynthesizeCt(p) => {
@@ -3229,6 +3287,45 @@ impl Default for SynthesizeCt {
             mask: "network".into(),
             device: Device::default(),
             folder: "sct/{input}".into(),
+        }
+    }
+}
+
+/// The phases of a breath predicted from one CT ([`crate::breathing`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PredictBreathing {
+    /// The phase the CT was taken in, percent.
+    pub source_phase: f64,
+    /// Where the lobes come from: `total` (1.5 mm), `fast` (3 mm) or
+    /// `structures` (the five lobes already on the CT).
+    pub lobes: String,
+    /// Carry every structure of the CT onto the phases.
+    pub carry: bool,
+    /// Structures that move as the lungs do though the lobes leave them out
+    /// (a tumour), separated by commas; carried in any case.
+    pub moves_with_lungs: String,
+    /// File the five lobes as structures of each phase.
+    pub file_lobes: bool,
+    /// The lungs slide along the chest wall rather than drag it along.
+    pub sliding: bool,
+    pub device: Device,
+    /// Where the series' files go: inside the run folder, or absolute;
+    /// `{input}` is the study's title.
+    pub folder: String,
+}
+
+impl Default for PredictBreathing {
+    fn default() -> Self {
+        PredictBreathing {
+            source_phase: 70.0,
+            lobes: "total".into(),
+            carry: true,
+            moves_with_lungs: String::new(),
+            file_lobes: true,
+            sliding: true,
+            device: Device::default(),
+            folder: "breathing/{input}".into(),
         }
     }
 }

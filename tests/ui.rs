@@ -2510,3 +2510,94 @@ fn the_save_menu_writes_structures_as_surfaces() {
     assert!(!ui.has(&Target::containing("animated")));
     assert_all_named(&ui, "the surfaces menu");
 }
+
+/// *Image generation ▸ Breathing motion*, from the click to the 4D group in
+/// the tree: the lobes are the CT's own structures and the lung model the
+/// stand-in of `common::lungs`, so nothing is downloaded and the target's
+/// way is known.
+#[test]
+fn a_breath_is_predicted_from_the_module_and_lands_as_a_4d_group() {
+    let _turn = turn();
+    common::lungs::toy_model(&rust_dicom_station::settings::default_models_dir());
+    let folder = common::lungs::chest_folder(
+        &common::target_dir("ui-test-chest"),
+        ["Lung_LUL", "Lung_LLL", "Lung_RUL", "Lung_RML", "Lung_RLL"],
+    );
+    let mut ui = Ui::open(Opts {
+        datasets: [Some(folder), None],
+        ..Opts::default()
+    });
+    assert!(ui.settle(SETTLE), "the chest did not finish loading");
+    let out = common::target_dir("ui-test-out");
+    let steps = |ui: &mut Ui, steps: &[&str]| {
+        for step in steps {
+            ui.run_step(&serde_json::from_str(step).unwrap(), &out)
+                .unwrap_or_else(|e| panic!("{step}: {e:#}\n{}", ui.tree_text()));
+        }
+    };
+    steps(
+        &mut ui,
+        &[
+            r#"{"click": {"label": "Modules", "role": "button"}}"#,
+            r#"{"click": {"label": "Image generation", "role": "checkbox"}}"#,
+            r#"{"key": "Escape"}"#,
+        ],
+    );
+    let arrow = Target::label("Unfold Image generation");
+    if ui.has(&arrow) {
+        ui.invoke(&arrow).unwrap();
+    } else {
+        ui.invoke(&Target::label("Image generation").role("button"))
+            .unwrap();
+    }
+    ui.settle(SETTLE);
+    steps(
+        &mut ui,
+        &[
+            r#"{"click": {"label": "🎞 Breathing motion", "role": "button"}}"#,
+            r#"{"expect": {"contains": "Predicted, not acquired"}}"#,
+            r#"{"expect": {"contains": "to download once"}}"#,
+            r#"{"click": "TotalSegmentator (1.5 mm)"}"#,
+            r#"{"click": "the CT's own lobe structures"}"#,
+            r#"{"expect": {"contains": "Weights cached"}}"#,
+            r#"{"click": "the lobes only"}"#,
+        ],
+    );
+    // The list may reach past the window's edge, so not a click.
+    ui.invoke(&Target::label("TARGET").role("checkbox"))
+        .unwrap_or_else(|e| panic!("{e:#}\n{}", ui.tree_text()));
+    ui.settle(SETTLE);
+    ui.key("Escape").unwrap();
+    ui.settle(SETTLE);
+    assert_all_named(&ui, "the breathing motion section");
+    // The lobes are of the CT's active set, so are the structures to move.
+    ui.invoke(&Target::label("▶ Predict breathing").role("button"))
+        .unwrap_or_else(|e| panic!("{e:#}\n{}", ui.tree_text()));
+    assert!(ui.settle(SETTLE), "the prediction did not finish");
+    let text = ui.tree_text();
+    assert!(
+        ui.has(&Target::containing("✔ Predicted breathing (10 phases)")),
+        "no result:\n{text}"
+    );
+    // The target goes with the lungs: 0 to 90 % of the stand-in's stroke.
+    assert!(ui.has_label("18.0 mm"), "{text}");
+    assert!(
+        ui.has(&Target::containing("Predicted breathing (10 phases)").role("button")),
+        "no 4D group in the tree:\n{text}"
+    );
+    assert!(ui.has(&Target::containing("outside the lobes, so it stands still")));
+    assert_all_named(&ui, "the breathing motion section with a result");
+    // The CT stays on screen; once a phase is shown, the group's structures
+    // (the phantom's three and the lobes, once) can be saved animated.
+    steps(
+        &mut ui,
+        &[
+            r#"{"click": "Unfold 🎞 Predicted breathing (10 phases)"}"#,
+            r#"{"click": {"contains": "Predicted breathing 50%", "role": "button"}}"#,
+            r#"{"click": {"label": "Save", "role": "button"}}"#,
+            r#"{"click": {"contains": "Structures as surfaces", "role": "button"}}"#,
+            r#"{"expect": {"contains": "8 structure(s)"}}"#,
+            r#"{"expect": {"contains": "the 10 phases of Predicted breathing (10 phases), animated"}}"#,
+        ],
+    );
+}

@@ -611,31 +611,18 @@ mod tests {
 
     type B = burn::backend::NdArray;
 
-    #[test]
-    fn segresnet_matches_monai() {
+    /// The two networks' outputs against MONAI's: the worst relative error.
+    fn errors_against_monai<B: Backend>(dev: &B::Device) -> [f32; 2] {
         let p = fixture("segresnet");
-        let dev = Default::default();
-        let net = SegResNet::<B>::load(
-            &p,
-            2,
-            &[1, 2, 2, 4],
-            &[1, 1, 1],
-            3,
-            NormKind::Group(2),
-            &dev,
-        )
-        .unwrap();
+        let net =
+            SegResNet::<B>::load(&p, 2, &[1, 2, 2, 4], &[1, 1, 1], 3, NormKind::Group(2), dev)
+                .unwrap();
         let x = p.get("__input", &[1, 1, 16, 16, 16]).unwrap();
         let want = p.get("__output", &[1, 3, 16, 16, 16]).unwrap();
-        let got = ops::to_vec(net.forward(ops::from_slice(x, [1, 1, 16, 16, 16], &dev)));
-        let w = worst(&got, want);
-        assert!(w < 1e-4, "relative error {w:e}");
-    }
+        let got = ops::to_vec(net.forward(ops::from_slice(x, [1, 1, 16, 16, 16], dev)));
+        let plain = worst(&got, want);
 
-    #[test]
-    fn segresnet_ds_matches_monai() {
         let p = fixture("segresnetds");
-        let dev = Default::default();
         let net = SegResNetDs::<B>::load(
             &p,
             "",
@@ -646,14 +633,35 @@ mod tests {
             Some("up_layers"),
             None,
             true,
-            &dev,
+            dev,
         )
         .unwrap();
         let x = p.get("__input", &[1, 1, 16, 16, 32]).unwrap();
         let want = p.get("__output", &[1, 3, 16, 16, 32]).unwrap();
-        let got = ops::to_vec(net.forward(ops::from_slice(x, [1, 1, 16, 16, 32], &dev)));
-        let w = worst(&got, want);
-        assert!(w < 1e-4, "relative error {w:e}");
+        let got = ops::to_vec(net.forward(ops::from_slice(x, [1, 1, 16, 16, 32], dev)));
+        [plain, worst(&got, want)]
+    }
+
+    #[test]
+    fn both_networks_match_monai() {
+        let e = errors_against_monai::<burn::backend::NdArray>(&Default::default());
+        assert!(e.iter().all(|e| *e < 1e-4), "relative errors {e:?}");
+    }
+
+    /// The same through the GPU's convolutions. Needs a GPU:
+    /// `RDS_GPU_TESTS=1 cargo test -p rds-engines -- --ignored gpu_networks`.
+    #[cfg(feature = "gpu")]
+    #[test]
+    #[ignore]
+    fn the_gpu_networks_match_monai() {
+        if std::env::var_os("RDS_GPU_TESTS").is_none() {
+            eprintln!("RDS_GPU_TESTS is not set");
+            return;
+        }
+        let ctx = crate::nn::device::GpuContext::try_new().expect("a GPU");
+        let e = errors_against_monai::<burn::backend::Wgpu>(ctx.device());
+        eprintln!("relative errors {e:?}");
+        assert!(e.iter().all(|e| *e < 1e-3), "relative errors {e:?}");
     }
 
     #[test]

@@ -45,7 +45,8 @@ rust-dicom-station
 │   ├── Modules panel, fifteen sections from one list (app/modules.rs):
 │   │   Image information, Image playback, registration, simulation,
 │   │   Image generation (image synthesis: synthetic CT and its evaluation;
-│   │   DRR, filed under the planar images), Structure editor
+│   │   breathing motion: a predicted 4DCT; DRR, filed under the planar
+│   │   images), Structure editor
 │   │   (insert, edit, combine), Structure auto tools (body contour, the
 │   │   engines, the auto-segmentation results), propagation (with transfer
 │   │   by relationship), Structure comparison, Structure details, Structure
@@ -202,7 +203,7 @@ rust-dicom-station
 │   ├── Render: window / level, dose colorwash, marching-squares isodose, contour ∩ plane
 │   └── Progress: message, fraction, device, cancel, phase window
 │
-├── Tests: 36 integration suites + in-module unit tests, synthetic phantom, reference dumps
+├── Tests: 37 integration suites + in-module unit tests, synthetic phantom, reference dumps
 ├── Examples: headless CLIs and probes for the engines (shared examples/common)
 ├── Fixtures: examples/gen_ops_fixtures.rs and the f64 reference kernels of tests/common/ops_ref.rs
 ├── Installer: Windows setup (shortcuts, VC++ runtime, optional weight prefetch, uninstall,
@@ -601,7 +602,9 @@ src/
                       the ticked structures against one dose (physical /
                       effective), recomputed whenever they change
     image_gen.rs      the Image generation module: one workspace row over the
-                      Image synthesis and DRR sections
+                      Image synthesis, Breathing motion and DRR sections
+    breath_win.rs     its Breathing motion section: a 4DCT predicted from the
+                      displayed CT (breathing), merged as a 4D group
     drr_win.rs        its DRR section: geometry, projectors, comparison; every
                       rendering filed under the planar images and shown in the
                       row's planar panes
@@ -882,6 +885,14 @@ src/
                     write_derived_image_series) read back for merging; eval.rs
                     the comparison with a CT (MAE / ME / RMSE per HU class,
                     PSNR, SSIM, WET through an HU-to-RSP table, organ Dice)     Sim
+  breathing/        a 4DCT predicted from one chest CT with the engine
+                    lungmotion: the lung model fitted to the lobes (fit.rs:
+                    affine, six shape coefficients, the surface drawn onto
+                    them; nearest.rs its point search), the surface's motion
+                    spread into a field that slides along the chest wall
+                    (field.rs), the phases written, read back and grouped
+                    with their structures (run.rs), the comparison with a
+                    real 4DCT (eval.rs)                                         4D
   rsp.rs            relative stopping power from either kind of CT: an RSP
                     image's values as they are, an HU image's through the
                     table; one CT's RSP minus another's as a volume (stored
@@ -1012,7 +1023,9 @@ crates/            the workspace's library crates; lib.rs re-exports their
       attention.rs      multi-head attention, optionally causally masked
       fastconv.rs       burn convolutions that hand the CPU backend's work to the
                         U-Net GEMM kernels (conv 2-D / 3-D, SegResNetDS's
-                        stride-2 transposed conv as eight sub-pixel convs)
+                        stride-2 transposed conv as eight sub-pixel convs) and
+                        run the GPU's 3-D ones as im2col and a matmul
+                        (conv3d_gemm, which autoseg/gpu.rs runs on too)
 
     zoo/              the registry of automatic models: AutoModel (every family
                       behind one key, label, group, modality, licence, class
@@ -1088,6 +1101,10 @@ crates/            the workspace's library crates; lib.rs re-exports their
                       UNet++ on the CPU (cpu.rs) and over burn for the GPU
                       (net.rs), KonfAI's prediction recipe to the rounding
                       (pre.rs), folders of the user's checkpoints (custom.rs) Sim
+    lungmotion/       the lungs' surface motion over a breath (pure-Rust
+                      MONAI-Physio): the shape model, normalisation and
+                      loading (mod.rs), PhysicsNeMo's MeshGraphNet on the CPU
+                      (mgn.rs), the template's VTK file (vtp.rs)              4D
 
     segvol/           prompt segmentation (pure-Rust SegVol)                       Seg
       weights.rs        the checkpoint and tokenizer files, load(), licensing notes
@@ -1445,6 +1462,7 @@ on Linux):
   fennecseg/fennecseg-<name>-v<version>/model.json + weights.safetensors
   fennecseg/fennecseg-lens-v0.3.0/model.json, fusion.json, image.json,
                                   image.safetensors
+  monai_physio/lung_motion.safetensors    (the shape model and the network)
 ```
 
 `models.rs` owns the layout and the inventory behind the model manager;
@@ -1559,7 +1577,7 @@ cargo feature `pacs-server` (off by default) adds `axum`, `axum-server`
 
 ## Testing
 
-Thirty-six integration suites (six of them behind the `mcp` or `pacs-server` feature) plus in-module unit tests run against the same
+Thirty-seven integration suites (six of them behind the `mcp` or `pacs-server` feature) plus in-module unit tests run against the same
 code paths the GUI uses, with no external data or tooling: the analytic
 phantom round trip (**synthetic_study**), simulate → export → reload
 (**simulate_export**), rigid and B-spline recovery of known transforms
@@ -1580,7 +1598,10 @@ workflow example rebuilt on the 4D phantom and run end to end, in the
 background and step by step (**workflow_graph**), the other workflow steps,
 reruns, parallel rows against the serial run, a batch and the synthetic-CT
 steps (**workflow_steps**), a synthetic CT written into its study, read
-back and evaluated (**sct**), and the three
+back and evaluated (**sct**), a breath predicted from one CT with a
+stand-in lung model whose motion is known, down to the images, the
+structures and the 4D group, beside a real 4DCT and reloaded
+(**breathing**), and the three
 engines assembled and run without a download - a miniature nnU-Net with the
 exact checkpoint naming (**autoseg**), and synthesized checkpoints with the
 real key names and shapes for **segvol** and **medsam2**, so genuine forward

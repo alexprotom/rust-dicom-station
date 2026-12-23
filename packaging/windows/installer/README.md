@@ -69,9 +69,9 @@ publisher" warning on first run.
   tumour models, NV-Segment-CTMR, `brain_aneurysm`, and the licensed
   TotalSegmentator models when a licence number is set) and *Choose
   the models one by one*, a list grouped by engine with each model's
-  licence and size (SegVol and MedSAM2 are not in it: their weights are
-  fetched by the viewer only, at your request; see docs/segvol.md and
-  docs/medsam2.md). What a choice still has to fetch, and how many of its
+  licence and size (SegVol, MedSAM2 and MONAI-Physio's lung motion are not
+  in it: their weights are fetched by the viewer only, at your request; see
+  docs/segvol.md, docs/medsam2.md and docs/breathing-motion.md). What a choice still has to fetch, and how many of its
   models are for non-commercial use only, is shown under it. Non-commercial
   weights are downloaded only when chosen, to this computer, and never
   redistributed. The weights go where the viewer keeps every engine's: the

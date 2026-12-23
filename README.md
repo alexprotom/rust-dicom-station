@@ -2,7 +2,7 @@
 
 [![rust-dicom-station](https://snapcraft.io/rust-dicom-station/badge.svg)](https://snapcraft.io/rust-dicom-station) [![CI](https://github.com/alexprotom/rust-dicom-station/actions/workflows/ci.yml/badge.svg)](https://github.com/alexprotom/rust-dicom-station/actions/workflows/ci.yml) 
 
-RDS (Rust DICOM Station) is open-source software for medical imaging and radiotherapy research, analysis, and QA, **written entirely in Rust**. It loads complete radiotherapy studies (CT, MR and PET series, RTSTRUCT, RTDOSE, photon and ion RTPLAN, DICOM SEG, planar images, spatial and deformable registrations, and treatment records) into an integrated environment for visualization, comparison and quantitative analysis. Beyond the classic linked MPR layout and multi-workspace comparison (up to four studies side by side), RDS provides image registration, structure propagation, contouring, DRR generation, dose-volume histograms, 4D motion analysis, interactive and AI-assisted segmentation, 3D visualization, DICOM editing and export, a PACS of its own that an optional server shares with other stations, and workflows that run a whole pipeline again on other data, from the viewer or from an AI assistant over MCP. The same program runs on Windows, Linux, macOS, Android tablets, iPad and iPhone. The entire processing stack is native Rust: functionality normally provided through C/C++ or Python frameworks, including elastix- and plastimatch-style registration, ITK-style ray casting, TotalSegmentator, MRSegmentator, lungmask, MONAI SegResNet, CT-FM, VISTA-3D, nnInteractive, SegVol, MedSAM2, TotalSynth's synthetic CT, and FennecSeg with the FennecLens body estimates, is re-implemented directly in Rust without bindings to those frameworks.
+RDS (Rust DICOM Station) is open-source software for medical imaging and radiotherapy research, analysis, and QA, **written entirely in Rust**. It loads complete radiotherapy studies (CT, MR and PET series, RTSTRUCT, RTDOSE, photon and ion RTPLAN, DICOM SEG, planar images, spatial and deformable registrations, and treatment records) into an integrated environment for visualization, comparison and quantitative analysis. Beyond the classic linked MPR layout and multi-workspace comparison (up to four studies side by side), RDS provides image registration, structure propagation, contouring, DRR generation, dose-volume histograms, 4D motion analysis, interactive and AI-assisted segmentation, 3D visualization, DICOM editing and export, a PACS of its own that an optional server shares with other stations, and workflows that run a whole pipeline again on other data, from the viewer or from an AI assistant over MCP. The same program runs on Windows, Linux, macOS, Android tablets, iPad and iPhone. The entire processing stack is native Rust: functionality normally provided through C/C++ or Python frameworks, including elastix- and plastimatch-style registration, ITK-style ray casting, TotalSegmentator, MRSegmentator, lungmask, MONAI SegResNet, CT-FM, VISTA-3D, nnInteractive, SegVol, MedSAM2, TotalSynth's synthetic CT, MONAI-Physio's lung motion, and FennecSeg with the FennecLens body estimates, is re-implemented directly in Rust without bindings to those frameworks.
 
 ![overview](docs/screenshot_overview.png)
 
@@ -273,6 +273,10 @@ See [Building from source](#building-from-source) below.
   then judged against a CT of the patient (HU errors per tissue class, SSIM,
   water-equivalent thickness, organ Dice); folders of your own fine-tuned
   checkpoints run the same way.
+* **Breathing motion from one CT** - MONAI-Physio's lung motion model
+  rebuilt natively: ten predicted breathing phases as a 4D group with the
+  CT's structures on each, for trying a 4D workflow without a 4DCT.
+  Predicted, not acquired: the average breathing of other patients.
 * **Tools** - DICOM export with an editable tag table; structures as
   surfaces for other programs (STL, OBJ, OpenUSD in patient millimetres,
   tagged for 3D Slicer; a 4D group as one animated USD layer); a model
@@ -358,6 +362,7 @@ https://alexprotom.github.io/rust-dicom-station/
 | [docs/medsam2.md](docs/medsam2.md) | Propagating a prompt through a stack: the MedSAM2 and Efficient MedSAM2 re-implementation |
 | [docs/interactive-segmentation.md](docs/interactive-segmentation.md) | Interactive segmentation: nnInteractive and VISTA-3D's point mode, validation, licensing |
 | [docs/synthetic-ct.md](docs/synthetic-ct.md) | Synthetic CT from MR or CBCT: TotalSynth, the module, the recipe, the evaluation against a CT, validation, licensing |
+| [docs/breathing-motion.md](docs/breathing-motion.md) | A predicted 4DCT from one chest CT: MONAI-Physio's lung motion model, what it is worth on a real 4DCT, limits, licensing |
 | [docs/body-estimates.md](docs/body-estimates.md) | Age, sex, weight and height from a CT: FennecLens, its measurements, fusion and image model, the "unknown" flags, validation against the reference, licensing |
 | [docs/pacs.md](docs/pacs.md) | This station's PACS: the window, where and how the studies are stored, filing, loading, sending changes back |
 | [docs/pacs-server.md](docs/pacs-server.md) | The PACS server: setting it up on a network and over the internet, pairing stations, mirror and sync, tasks run on the server, security |
@@ -406,6 +411,9 @@ BY-NC 4.0), downloaded the same way; see
 [docs/synthetic-ct.md](docs/synthetic-ct.md). Body estimates re-implement
 FennecLens and its FennecSeg models (Mokhtari & Mokhtari, 2026; code and
 weights Apache-2.0); see [docs/body-estimates.md](docs/body-estimates.md).
+Breathing motion re-implements the lung motion model of MONAI-Physio (code
+Apache-2.0; its weights state no licence), downloaded the same way; see
+[docs/breathing-motion.md](docs/breathing-motion.md).
 
 This software is a station for research and QA convenience. **Not a medical
 device, neither CE-marked nor FDA-cleared, and not for clinical

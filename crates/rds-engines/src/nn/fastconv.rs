@@ -7,7 +7,10 @@
 //! GFLOP/s through it, minutes per slice stack instead of seconds). The
 //! networks stay generic over the backend; only these calls look at which
 //! one they were given, and on the CPU backend move the tensors' data
-//! through the GEMM kernels and back. On the GPU they are burn's own.
+//! through the GEMM kernels and back. On the GPU the 3-D convolutions are
+//! im2col and burn's matmul ([`conv3d_gemm`], which the nnU-Net family's
+//! `autoseg/gpu.rs` runs on too), a multiple faster than burn's own direct
+//! kernels; the 2-D and 1 x 1 x 1 ones are burn's.
 //!
 //! The weights are a [`Kernel`]: on the CPU backend the plain values the
 //! kernels read, so that no call copies them out of a burn tensor (on
@@ -20,8 +23,8 @@ use std::borrow::Cow;
 
 use burn::tensor::backend::Backend;
 use burn::tensor::module::{conv2d as burn_conv2d, conv3d as burn_conv3d, conv_transpose3d};
-use burn::tensor::ops::{ConvOptions, ConvTransposeOptions};
-use burn::tensor::{Tensor, TensorData};
+use burn::tensor::ops::{ConvOptions, ConvTransposeOptions, PadMode};
+use burn::tensor::{Int, Slice, Tensor, TensorData};
 
 use crate::autoseg::cpu::{self, conv3d_padded, Act};
 
@@ -160,6 +163,240 @@ pub fn conv2d<B: Backend>(
     tensor(out, [n, cout, oh, ow], &dev)
 }
 
+/// Whether the GPU's 3-D convolutions go through [`conv3d_gemm`] (the
+/// default) rather than burn's own kernels, which `RDS_GPU_CONV=direct`
+/// asks for: on the WGSL compiler burn has only its direct convolution (the
+/// implicit-GEMM kernels need cooperative-matrix instructions WGSL does not
+/// have), and that runs at under a tenth of what the matmul does on the
+/// same card. Both sum the same products in another order, so the values
+/// differ in the last bits; kept for comparing the two.
+pub fn gemm_conv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RDS_GPU_CONV").map_or(true, |v| v != "direct"))
+}
+
+/// Floats of im2col one chunk of output slices builds at most (256 MB;
+/// the taps cut out for it and the matmul's output come on top, so a few
+/// hundred megabytes in all): a few slices of a full-resolution layer at a
+/// time, so the memory a window needs on the device grows by a bounded
+/// amount, not by the layer's whole `taps x` copy of its input.
+const GEMM_COL_FLOATS: usize = 64 << 20;
+
+/// Floats of input up to which [`conv3d_gemm`] holds copies beside it
+/// (640 MB): the input padded in one piece, the pieces of the output joined
+/// at the end. A larger input is padded a chunk at a time and its output
+/// written in place. The copies are the faster, by a few percent of
+/// TotalSegmentator's time at 1.5 mm, whose widest input is 64 channels of a
+/// 128-cubed patch, 537 MB; over NV-Segment-CTMR's 192 x 192 x 128 window of
+/// 48 channels, 906 MB, both take the same time, and the copies are
+/// gigabytes at the peak.
+const COPY_FLOATS: usize = 160 << 20;
+
+/// A convolution of one item, `[1, cin, d, h, w]`, zero-padded by `pad`
+/// (before, after) on each axis, with any stride, as im2col and a matmul.
+/// For a few output slices at a time the taps of the input they read, padded,
+/// are cut out (stepped by the stride) and stacked into the columns
+/// `[voxels, cin * taps]`, in the order of the weights' own flattening
+/// (`[cout, cin, kd, kh, kw]` is `[cout, cin * taps]`), and multiplied by
+/// the weights transposed, `wt` = `[cin * taps, cout]`; the products,
+/// `[voxels, cout]`, are turned back to channels first and joined along the
+/// depth. Voxels as rows is the orientation burn's tiled matmul runs fastest
+/// in here (a tenth faster than `[cout, voxels]`). Above [`COPY_FLOATS`]
+/// neither a padded copy of the input nor the pieces of the output are held
+/// beside the whole.
+pub fn conv3d_gemm<B: Backend>(
+    x: Tensor<B, 5>,
+    wt: &Tensor<B, 2>,
+    b: Option<&Tensor<B, 1>>,
+    kernel: [usize; 3],
+    stride: [usize; 3],
+    pad: [(usize, usize); 3],
+) -> Tensor<B, 5> {
+    let copies = x.dims().iter().product::<usize>() <= COPY_FLOATS;
+    conv3d_gemm_by(x, wt, b, kernel, stride, pad, (GEMM_COL_FLOATS, copies))
+}
+
+/// [`conv3d_gemm`] with at most `floats` floats of im2col at a time, with or
+/// without the `copies` of [`COPY_FLOATS`].
+fn conv3d_gemm_by<B: Backend>(
+    x: Tensor<B, 5>,
+    wt: &Tensor<B, 2>,
+    b: Option<&Tensor<B, 1>>,
+    kernel: [usize; 3],
+    stride: [usize; 3],
+    pad: [(usize, usize); 3],
+    (floats, copies): (usize, bool),
+) -> Tensor<B, 5> {
+    let dev = x.device();
+    let [_, cin, d, h, w] = x.dims();
+    let [k, cout] = wt.dims();
+    let out_len = |len: usize, a: usize| (len + pad[a].0 + pad[a].1 - kernel[a]) / stride[a] + 1;
+    let (od, oh, ow) = (out_len(d, 0), out_len(h, 1), out_len(w, 2));
+    let bias: Option<Tensor<B, 2>> = b.map(|b| b.clone().reshape([1, cout]));
+    // The input, or in its place the padded copy.
+    let mut x: Tensor<B, 4> = x.reshape([cin, d, h, w]);
+    if copies {
+        x = x.pad(pad, PadMode::Constant(0.0));
+    }
+    let plane = oh * ow;
+    let cz = (floats / (k * plane).max(1)).clamp(1, od);
+    // `n` positions from `start`, `step` apart.
+    let span = |start: usize, n: usize, step: usize| {
+        Slice::new(
+            start as isize,
+            Some((start + (n - 1) * step + 1) as isize),
+            step as isize,
+        )
+    };
+    let mut outs: Vec<Tensor<B, 4>> = Vec::new();
+    for z0 in (0..od).step_by(cz) {
+        let n = cz.min(od - z0);
+        // The padded slices these output slices read, `lo..hi`, and where
+        // they start in `xp`.
+        let lo = z0 * stride[0];
+        let hi = lo + (n - 1) * stride[0] + kernel[0];
+        let (xp, base) = if copies {
+            (x.clone(), lo)
+        } else {
+            // The part of them that is the input's.
+            let first = lo.saturating_sub(pad[0].0).min(d);
+            let last = hi.saturating_sub(pad[0].0).clamp(first, d);
+            let before = pad[0].0.saturating_sub(lo);
+            let after = hi - lo - before - (last - first);
+            let slab = x.clone().narrow(1, first, last - first);
+            let ends = [(before, after), pad[1], pad[2]];
+            (slab.pad(ends, PadMode::Constant(0.0)), 0)
+        };
+        let mut taps: Vec<Tensor<B, 2>> = Vec::with_capacity(kernel.iter().product());
+        for kz in 0..kernel[0] {
+            for ky in 0..kernel[1] {
+                for kx in 0..kernel[2] {
+                    taps.push(
+                        xp.clone()
+                            .slice([
+                                Slice::new(0, Some(cin as isize), 1),
+                                span(base + kz, n, stride[0]),
+                                span(ky, oh, stride[1]),
+                                span(kx, ow, stride[2]),
+                            ])
+                            .reshape([cin, n * plane]),
+                    );
+                }
+            }
+        }
+        // [cin, taps, voxels] → [cin * taps, voxels] → [voxels, cin * taps]
+        let col: Tensor<B, 3> = Tensor::stack(taps, 1);
+        let col = col.reshape([k, n * plane]).transpose();
+        let mut y = col.matmul(wt.clone());
+        if let Some(bias) = &bias {
+            y = y + bias.clone();
+        }
+        let y: Tensor<B, 4> = y.transpose().reshape([cout, n, oh, ow]);
+        if copies || n == od {
+            outs.push(y);
+        } else {
+            let all = outs
+                .pop()
+                .unwrap_or_else(|| Tensor::empty([cout, od, oh, ow], &dev));
+            outs.push(all.slice_assign([0..cout, z0..z0 + n, 0..oh, 0..ow], y));
+        }
+    }
+    // One piece needs no joining, which would copy it.
+    let out = match outs.len() {
+        1 => outs.remove(0),
+        _ => Tensor::cat(outs, 1),
+    };
+    out.reshape([1, cout, od, oh, ow])
+}
+
+/// `ConvTranspose3d(kernel 3, stride 2, padding 1, output_padding 1)` of
+/// one item as a single [`conv3d_gemm`]. Along an axis an even output `2m`
+/// takes tap 1 of input `m`, an odd one `2m + 1` taps 2 and 0 of inputs `m`
+/// and `m + 1` (as [`cpu::conv_transpose3d_k3s2`]), so the eight outputs
+/// that grow from an input voxel are a convolution over the 2 x 2 x 2
+/// inputs from it on, with eight times the channels and zeros for the
+/// taps a parity does not read; a permutation then interleaves them.
+fn conv_transpose3d_k3s2_gemm<B: Backend>(
+    x: Tensor<B, 5>,
+    w: Tensor<B, 5>,
+    b: Option<&Tensor<B, 1>>,
+    by: (usize, bool),
+) -> Tensor<B, 5> {
+    let dev = x.device();
+    let [_, _, d, h, wd] = x.dims();
+    let [cin, cout, ..] = w.dims();
+    // Along an axis, the tap that takes input `m + offset` to output
+    // `2m + parity`: `TAP[parity][offset]`, 3 where there is none.
+    const TAP: [[i32; 2]; 2] = [[1, 3], [2, 0]];
+    let mut index = Vec::with_capacity(64);
+    for offset in 0..8 {
+        for parity in 0..8 {
+            let t = [2, 1, 0].map(|a| TAP[parity >> a & 1][offset >> a & 1]);
+            // Past the 27 taps, the zero padded on.
+            index.push(if t.contains(&3) {
+                27
+            } else {
+                t[0] * 9 + t[1] * 3 + t[2]
+            });
+        }
+    }
+    let index = Tensor::<B, 1, Int>::from_data(TensorData::new(index, [64]), &dev);
+    let wt: Tensor<B, 2> = w
+        .reshape([cin * cout, 27])
+        .pad([(0, 0), (0, 1)], PadMode::Constant(0.0))
+        .select(1, index)
+        .reshape([cin, cout, 8, 8])
+        .permute([0, 2, 1, 3])
+        .reshape([cin * 8, cout * 8]);
+    let y = conv3d_gemm_by(x, &wt, None, [2; 3], [1; 3], [(0, 1); 3], by);
+    // [cout, pz, py, px, d, h, w], the parities in between their axes: py
+    // after h, then pz after d and px after w (the CPU backend, which tests
+    // this, has six dimensions at most).
+    let y: Tensor<B, 6> = y.reshape([cout, 2, 2, 2 * d, h, wd]);
+    let y: Tensor<B, 6> = y
+        .permute([0, 1, 3, 4, 2, 5])
+        .reshape([cout, 2, 2, d, 2 * h, wd]);
+    let y: Tensor<B, 5> = y
+        .permute([0, 3, 1, 4, 5, 2])
+        .reshape([1, cout, 2 * d, 2 * h, 2 * wd]);
+    match b {
+        Some(b) => y + b.clone().reshape([1, cout, 1, 1, 1]),
+        None => y,
+    }
+}
+
+/// Multiply-adds from which a GPU convolution ends its submission: 32
+/// smaller ones, the most a submission holds, take under a second (burn's
+/// direct kernel does 170 to 450 billion a second on an RTX 4070).
+const OWN_SUBMISSION: u64 = 1 << 32;
+
+/// Multiply-adds of the convolution with weights `w` that gave `y`: every
+/// output voxel reads the whole kernel of every input channel (at most, for
+/// a transposed one).
+fn macs<B: Backend>(y: &Tensor<B, 5>, w: &Kernel<B, 5>) -> u64 {
+    let [n, _, d, h, wd] = y.dims();
+    [n, d, h, wd]
+        .iter()
+        .chain(&w.dims())
+        .map(|&v| v as u64)
+        .product()
+}
+
+/// Have the GPU finish what is queued, up to and with a convolution of
+/// `macs` multiply-adds, when that is a large one. cubecl puts up to 32
+/// kernels into one submission, and Windows resets a graphics card that
+/// one submission keeps busy for two seconds ("Parent device is lost"):
+/// the seven convolutions that end a 192 x 192 x 128 window of
+/// NV-Segment-CTMR did, at 0.6 s each through burn's direct kernel. (The
+/// matmuls of [`conv3d_gemm`] are milliseconds each.)
+fn submit_large<B: Backend>(macs: u64, dev: &B::Device) {
+    if macs >= OWN_SUBMISSION {
+        if let Err(e) = B::sync(dev) {
+            panic!("{e:?}");
+        }
+    }
+}
+
 /// `Conv3d(kernel k, stride, padding)` on `[n, c, d, h, w]`.
 pub fn conv3d<B: Backend>(
     x: Tensor<B, 5>,
@@ -170,12 +407,22 @@ pub fn conv3d<B: Backend>(
 ) -> Tensor<B, 5> {
     let dev = x.device();
     if !is_cpu::<B>() {
-        return burn_conv3d(
+        let [cout, cin, kd, kh, kw] = w.dims();
+        let taps = kd * kh * kw;
+        if gemm_conv() && taps > 1 && x.dims()[0] == 1 {
+            let wt = w.tensor(&dev).reshape([cout, cin * taps]).transpose();
+            let b = b.map(|b| b.tensor(&dev));
+            let pad = [(padding, padding); 3];
+            return conv3d_gemm(x, &wt, b.as_ref(), [kd, kh, kw], [stride; 3], pad);
+        }
+        let y = burn_conv3d(
             x,
             w.tensor(&dev),
             b.map(|b| b.tensor(&dev)),
             ConvOptions::new([stride; 3], [padding; 3], [1, 1, 1], 1),
         );
+        submit_large::<B>(macs(&y, w), &dev);
+        return y;
     }
     let [n, c, d, h, wd] = x.dims();
     let [cout, _, kd, kh, kw] = w.dims();
@@ -231,12 +478,24 @@ pub fn conv_transpose3d_k3s2<B: Backend>(
 ) -> Tensor<B, 5> {
     let dev = x.device();
     if !is_cpu::<B>() {
-        return conv_transpose3d(
+        if gemm_conv() && x.dims()[0] == 1 {
+            let b = b.map(|b| b.tensor(&dev));
+            let copies = x.dims().iter().product::<usize>() <= COPY_FLOATS;
+            return conv_transpose3d_k3s2_gemm(
+                x,
+                w.tensor(&dev),
+                b.as_ref(),
+                (GEMM_COL_FLOATS, copies),
+            );
+        }
+        let y = conv_transpose3d(
             x,
             w.tensor(&dev),
             b.map(|b| b.tensor(&dev)),
             ConvTransposeOptions::new([2; 3], [1; 3], [1; 3], [1; 3], 1),
         );
+        submit_large::<B>(macs(&y, w), &dev);
+        return y;
     }
     let [n, c, d, h, wd] = x.dims();
     let [_, cout, _, _, _] = w.dims();
@@ -620,6 +879,58 @@ mod tests {
                 pad,
             ));
             assert_eq!(&both[..got.len()], &got[..]);
+        }
+    }
+
+    /// The GPU's convolutions, run on the CPU backend: against the
+    /// definition and the CPU's own, in one piece and in chunks of one and
+    /// two output slices, with and without the copies.
+    #[test]
+    fn the_matmul_convolutions_match_the_definition() {
+        let dev = Default::default();
+        let dims = [3usize, 5, 6, 7];
+        let x = values(dims.iter().product(), 1);
+        let xt = tensor::<Cpu, 5>(x.clone(), [1, 3, 5, 6, 7], &dev);
+        let close = |got: Tensor<Cpu, 5>, want: &[f32]| {
+            let got = data(got);
+            assert_eq!(got.len(), want.len());
+            for (a, b) in got.iter().zip(want) {
+                assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+            }
+        };
+        let ways = |two: usize| {
+            [1, two, usize::MAX]
+                .into_iter()
+                .flat_map(|floats| [(floats, true), (floats, false)])
+        };
+        let w = values(4 * 3 * 27, 7);
+        let bias = [0.5f32, -0.25, 0.0, 1.0];
+        let bt = tensor::<Cpu, 1>(bias.to_vec(), [4], &dev);
+        let wt = tensor::<Cpu, 2>(w.clone(), [4, 81], &dev).transpose();
+        for stride in [1, 2] {
+            let (mut want, od) = naive_conv3d(&x, dims, &w, 4, 3, stride, 1);
+            let n = od[0] * od[1] * od[2];
+            for (i, v) in want.iter_mut().enumerate() {
+                *v += bias[i / n];
+            }
+            let slice = 81 * od[1] * od[2];
+            for by in ways(2 * slice) {
+                let (k, s, p) = ([3; 3], [stride; 3], [(1, 1); 3]);
+                let got = conv3d_gemm_by(xt.clone(), &wt, Some(&bt), k, s, p, by);
+                assert_eq!(got.dims(), [1, 4, od[0], od[1], od[2]]);
+                close(got, &want);
+            }
+        }
+        let w = values(3 * 2 * 27, 11);
+        let b = [0.1f32, -0.2];
+        let wk = Kernel::<Cpu, 5>::new(&w, [3, 2, 3, 3, 3], &dev);
+        let bk = Kernel::<Cpu, 1>::new(&b, [2], &dev);
+        let want = data(conv_transpose3d_k3s2(xt.clone(), &wk, Some(&bk)));
+        let bt = bk.tensor(&dev);
+        for by in ways(2 * 24 * 42) {
+            let got = conv_transpose3d_k3s2_gemm(xt.clone(), wk.tensor(&dev), Some(&bt), by);
+            assert_eq!(got.dims(), [1, 2, 10, 12, 14]);
+            close(got, &want);
         }
     }
 

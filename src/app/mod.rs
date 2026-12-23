@@ -45,6 +45,7 @@ use pick::{CSV_FILES, PROTOCOL_FILES};
 mod auto_tools;
 mod body_win;
 mod box_seg;
+mod breath_win;
 mod chart_pane;
 mod chrome;
 mod combine;
@@ -1008,6 +1009,9 @@ pub struct ViewerApp {
     synth_job: Option<SegJob<synth_win::SynthDone>>,
     synth_eval_job: Option<SegJob<synth_win::EvalDone>>,
     synth_slot: usize,
+    // Breathing motion predicted from one CT (see `breathing`).
+    breath: breath_win::BreathState,
+    breath_job: Option<SegJob<breath_win::BreathDone>>,
 
     // Body / External contouring (see `bodymask`) - the one tool that can
     // answer with no network at all.
@@ -1438,6 +1442,8 @@ impl ViewerApp {
             synth_job: None,
             synth_eval_job: None,
             synth_slot: 0,
+            breath: breath_win::BreathState::default(),
+            breath_job: None,
             autoseg_job: None,
             autoseg_slot: 0,
             autoseg_dialog: None,

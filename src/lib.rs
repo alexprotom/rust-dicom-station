@@ -12,15 +12,16 @@ pub mod icon;
 // alone. Every module keeps the path it had here, `crate::loader` in the
 // viewer and `rust_dicom_station::medsam2` outside alike.
 pub use rds_domain::{
-    anonymize, archive, audit, beam_view, bodymask, burn_in, contours, curation, derived,
-    dicom_export, dicomfile, dicomseg, drr, dvh, export, extras, fourd, gen_test_data, generate,
-    gfx, gsps, iec, imginfo, livewire, loader, mesh3d, models, morphology, motion, pacs, par,
-    pathlen, planar_structs, portal, posture, projection, propagate, registration, render, report,
-    rooms, rsp, rt_surface, rtdose, rtplan, rtstruct, sct, segmentation, sessions, settings, setup,
-    simulate, sop, structops, surface_export, templates, testdata, workflow,
+    anonymize, archive, audit, beam_view, bodymask, breathing, burn_in, contours, curation,
+    derived, dicom_export, dicomfile, dicomseg, drr, dvh, export, extras, fourd, gen_test_data,
+    generate, gfx, gsps, iec, imginfo, livewire, loader, mesh3d, models, morphology, motion, pacs,
+    par, pathlen, planar_structs, portal, posture, projection, propagate, registration, render,
+    report, rooms, rsp, rt_surface, rtdose, rtplan, rtstruct, sct, segmentation, sessions,
+    settings, setup, simulate, sop, structops, surface_export, templates, testdata, workflow,
 };
 pub use rds_domain::{
-    autoseg, fennec, medsam2, nn, nninteractive, segresnet, segvol, synth, unet2d, vista3d, zoo,
+    autoseg, fennec, lungmotion, medsam2, nn, nninteractive, segresnet, segvol, synth, unet2d,
+    vista3d, zoo,
 };
 pub use rds_domain::{geometry, progress, volume};
 

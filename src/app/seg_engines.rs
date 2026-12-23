@@ -1063,6 +1063,7 @@ pub(super) fn tool_of(engine: Engine) -> &'static ToolInfo {
         Engine::NnInteractive => &INTERACTIVE_SEG,
         Engine::Synth => &super::synth_win::SYNTHESIS,
         Engine::FennecSeg => &AUTOSEG,
+        Engine::LungMotion => &super::breath_win::BREATHING,
     }
 }
 
@@ -1144,6 +1145,12 @@ pub(super) fn weights_licence(engine: Engine) -> (&'static str, bool) {
              TotalSegmentator dataset, ENHANCE.PET and TCIA collections, CC BY), downloaded \
              once from the official Hugging Face repository.",
             false,
+        ),
+        Engine::LungMotion => (
+            "Weights: MONAI-Physio's lung motion model, no licence declared for the file (its \
+             code is Apache-2.0, its training patients TCIA 4D-Lung, CC BY 3.0) - downloaded \
+             to this machine at your request only, never redistributed.",
+            true,
         ),
     }
 }

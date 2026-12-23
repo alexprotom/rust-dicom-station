@@ -15,6 +15,7 @@ pub mod archive;
 pub mod audit;
 pub mod beam_view;
 pub mod bodymask;
+pub mod breathing;
 pub mod burn_in;
 pub mod contours;
 pub mod curation;
@@ -76,5 +77,6 @@ pub mod mcp;
 // all of this was one crate.
 pub use rds_core::{geometry, progress, volume};
 pub use rds_engines::{
-    autoseg, fennec, medsam2, nn, nninteractive, segresnet, segvol, synth, unet2d, vista3d, zoo,
+    autoseg, fennec, lungmotion, medsam2, nn, nninteractive, segresnet, segvol, synth, unet2d,
+    vista3d, zoo,
 };

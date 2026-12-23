@@ -24,6 +24,7 @@
 //!   fennecseg/          FennecSeg's nine models and the FennecLens package,
 //!                       one fennecseg-<name>-v<version>/ folder each (the
 //!                       reference library's own local layout)
+//!   monai_physio/       MONAI-Physio's lung motion model (converted)
 //! ```
 //!
 //! The root can be moved (the interface has one "Model folder" field, kept
@@ -40,7 +41,9 @@ use anyhow::{Context, Result};
 use crate::progress::ProgressSink;
 use crate::settings::{app_dir, default_models_dir};
 use crate::zoo::{Licence, Modality};
-use crate::{autoseg, fennec, medsam2, nninteractive, segresnet, segvol, synth, unet2d, vista3d};
+use crate::{
+    autoseg, fennec, lungmotion, medsam2, nninteractive, segresnet, segvol, synth, unet2d, vista3d,
+};
 
 /// Name of the root folder.
 pub const DIR_NAME: &str = "models";
@@ -74,10 +77,12 @@ pub enum Engine {
     Synth,
     /// FennecSeg's compact models and the FennecLens body estimates.
     FennecSeg,
+    /// The lungs' motion over a breath (MONAI-Physio).
+    LungMotion,
 }
 
 impl Engine {
-    pub const ALL: [Engine; 13] = [
+    pub const ALL: [Engine; 14] = [
         Engine::TotalSegmentator,
         Engine::MrSegmentator,
         Engine::NnUnetV1,
@@ -91,6 +96,7 @@ impl Engine {
         Engine::NnInteractive,
         Engine::Synth,
         Engine::FennecSeg,
+        Engine::LungMotion,
     ];
 
     /// Sub-folder of the root.
@@ -109,6 +115,7 @@ impl Engine {
             Engine::NnInteractive => nninteractive::DIR,
             Engine::Synth => synth::DIR,
             Engine::FennecSeg => fennec::DIR,
+            Engine::LungMotion => lungmotion::DIR,
         }
     }
 
@@ -138,6 +145,7 @@ impl Engine {
             Engine::NnInteractive => "nnInteractive",
             Engine::Synth => "Synthetic CT (TotalSynth)",
             Engine::FennecSeg => "FennecSeg and FennecLens",
+            Engine::LungMotion => "Breathing motion (MONAI-Physio)",
         }
     }
 
@@ -255,6 +263,9 @@ pub enum AssetKind {
     /// The FennecLens package (its fusion models and image network; the six
     /// segmentation models it reads are rows of their own).
     Lens,
+    /// MONAI-Physio's lung motion model (the lobes it is fitted to are
+    /// TotalSegmentator's, rows of their own).
+    LungMotion,
 }
 
 /// One downloadable model as the model manager sees it.
@@ -532,6 +543,23 @@ pub fn inventory() -> Vec<ModelAsset> {
         spare: Vec::new(),
     });
 
+    out.push(ModelAsset {
+        kind: AssetKind::LungMotion,
+        engine: Engine::LungMotion,
+        key: format!("{}/lung_motion", Engine::LungMotion.subdir()),
+        label: lungmotion::LABEL.to_string(),
+        detail: "The motion of the lungs over a breath from one CT: a shape model of the lobes \
+                 and a MeshGraphNet, made from eleven patients. Also needs a TotalSegmentator \
+                 total model for the lobes.",
+        group: "",
+        licence: Licence::Undeclared,
+        modality: Some(crate::zoo::Modality::Ct),
+        download_bytes: lungmotion::DOWNLOAD_BYTES,
+        subdir: "",
+        ready: vec![lungmotion::CACHE_NAME.to_string()],
+        spare: Vec::new(),
+    });
+
     for asset in &mut out {
         add_partial_downloads(asset);
     }
@@ -696,6 +724,9 @@ pub fn ensure(asset: &ModelAsset, root: &Path, sink: &dyn ProgressSink) -> Resul
             for f in &fennec::lens::FILES {
                 f.ensure(&d, sink)?;
             }
+        }
+        AssetKind::LungMotion => {
+            lungmotion::ensure(root, sink)?;
         }
     }
     Ok(())
