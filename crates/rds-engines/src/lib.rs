@@ -21,6 +21,7 @@
 
 pub mod autoseg;
 pub mod fennec;
+pub mod lungmotion;
 pub mod medsam2;
 pub mod nn;
 pub mod nninteractive;

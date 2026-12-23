@@ -553,6 +553,7 @@ pub fn absolute_outputs(wf: &Workflow) -> Vec<String> {
             Op::Drr(p) => &p.folder,
             Op::Register2d3d(p) => &p.folder,
             Op::SynthesizeCt(p) => &p.folder,
+            Op::PredictBreathing(p) => &p.folder,
             Op::EvaluateSct(p) => &p.folder,
             Op::PredictPosture(p) => &p.folder,
             Op::PostureSample(p) => &p.folder,

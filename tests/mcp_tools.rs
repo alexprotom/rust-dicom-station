@@ -76,6 +76,7 @@ fn every_tool_has_a_schema_and_a_description() {
         "run_workflow",
         "synthesize_ct",
         "evaluate_sct",
+        "predict_breathing",
         "estimate_body",
         "model_classes",
         "estimate_modality",
@@ -899,6 +900,97 @@ fn saved_workflows_are_listed_and_run() {
     let cases = run["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 2, "{run}");
     assert!(cases.iter().all(|k| k["result"] == "every step ran"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_breath_is_predicted_and_measured() {
+    let dir = common::target_dir("test_mcp_tools_breathing");
+    let folder = common::lungs::chest_folder(
+        &dir.join("chest"),
+        ["Lung_LUL", "Lung_LLL", "Lung_RUL", "Lung_RML", "Lung_RLL"],
+    );
+    let mut core = Core::new(Config {
+        roots: vec![dir.clone()],
+        output_dir: Some(dir.join("out")),
+        models_dir: Some(dir.join("models")),
+        phi_policy: PhiPolicy::Redact,
+        device: "cpu".into(),
+        audit_log: false,
+        ..Config::default()
+    });
+    let c = &mut core;
+    call(c, "open_dataset", json!({"path": folder}));
+    let by = json!({"dataset": "ds1", "lobes": "structures"});
+    // No weights, and downloads are off.
+    let e = fail(c, "predict_breathing", by.clone());
+    assert!(e.contains("weights are not present"), "{e}");
+    common::lungs::toy_model(&dir.join("models"));
+    let e = fail(c, "predict_breathing", json!({"dataset": "ds1"}));
+    assert!(e.contains("weights are not present"), "the lobe model: {e}");
+    for (args, why) in [
+        (json!({"lobes": "nope"}), "unknown source of the lobes"),
+        (json!({"source_phase": 170}), "percentages"),
+        (json!({"phases": [0, 101]}), "percentages"),
+        (json!({"structures": ["LIVER"]}), "no structure"),
+        (json!({"moves_with_lungs": ["GTV"]}), "no structure"),
+    ] {
+        let mut a = by.clone();
+        for (k, v) in args.as_object().unwrap() {
+            a[k] = v.clone();
+        }
+        let e = fail(c, "predict_breathing", a);
+        assert!(e.contains(why), "{args}: {e}");
+    }
+
+    let r = call(
+        c,
+        "predict_breathing",
+        json!({
+            "dataset": "ds1", "lobes": "structures", "phases": [50, 0],
+            "moves_with_lungs": ["TARGET"], "file_lobes": false,
+        }),
+    );
+    assert_eq!(r["predicted_not_acquired"], true, "{r}");
+    assert!(r["summary"].as_str().unwrap().contains("not acquired"));
+    let phases = r["phases"].as_array().unwrap();
+    assert_eq!(phases.len(), 2);
+    assert_eq!(
+        (&phases[0]["phase"], &phases[1]["phase"]),
+        (&json!(0), &json!(50))
+    );
+    assert_eq!(
+        (&phases[0]["series"], &phases[1]["series"]),
+        (&json!(2), &json!(3))
+    );
+    let near = |v: &Value, want: f64| (v.as_f64().unwrap() - want).abs() < 0.3;
+    assert!(near(&phases[0]["surface_moved_max_mm"], 14.0), "{r}");
+    let mm = |name: &str| {
+        r["excursions_mm"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["structure"] == name)
+            .unwrap()["peak_to_peak"]
+            .clone()
+    };
+    assert!(near(&mm("TARGET"), 10.0), "{r}");
+    assert!(near(&mm("CORD"), 0.0), "{r}");
+
+    // The group is one the motion pipeline takes, with contours per phase.
+    let g = call(c, "list_4d_groups", json!({"dataset": "ds1"}));
+    assert!(g.to_string().contains("Predicted breathing"), "{g}");
+    let m = call(
+        c,
+        "analyse_motion",
+        json!({
+            "dataset": "ds1", "group": r["group"].to_string(),
+            "targets": [{"structure": "TARGET"}], "rigid": false, "deformable": false,
+        }),
+    );
+    let tracks = m["report"]["tracks"].as_array().unwrap();
+    let mm = tracks[0]["peak_to_peak_mm"].as_f64().unwrap();
+    assert!((mm - 10.0).abs() < 1.0, "{m}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

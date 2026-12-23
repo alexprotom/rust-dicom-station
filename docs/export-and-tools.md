@@ -292,7 +292,8 @@ costs in disk, and where to re-fetch a checkpoint after a bad download.
 Every model of every engine gets a row, under its engine (TotalSegmentator,
 MRSegmentator, nnU-Net v1, your nnU-Net models, lungmask, MONAI, CT-FM,
 VISTA-3D with NV-Segment-CTMR, SegVol, MedSAM2, nnInteractive, TotalSynth
-and your TotalSynth checkpoints, FennecSeg and FennecLens) and its
+and your TotalSynth checkpoints, FennecSeg and FennecLens, MONAI-Physio's
+lung motion) and its
 group within it: its state (ready / partly
 downloaded / missing), what it segments and on which modality, its licence
 (in the warning colour when it is not an open one), its size on disk or to
@@ -335,8 +336,8 @@ open tasks, MRSegmentator, lungmask, MONAI and CT-FM are Apache-2.0
 (TotalSegmentator's `brain_aneurysm` CC BY-NC 4.0); its licensed models
 come from its licence server for your licence number; the nnU-Net v1 models
 are CC BY-NC 4.0; VISTA-3D's are under the NVIDIA Open Model License and
-NV-Segment-CTMR's under NVIDIA's non-commercial licence; SegVol's carry no
-licence declaration; MedSAM2's are CC-BY-SA-4.0 with a research-only model
+NV-Segment-CTMR's under NVIDIA's non-commercial licence; SegVol's and
+MONAI-Physio's carry no licence declaration; MedSAM2's are CC-BY-SA-4.0 with a research-only model
 card; nnInteractive's are CC BY-NC-SA 4.0; FennecSeg's and FennecLens's are
 Apache-2.0. None is redistributed with the program.
 

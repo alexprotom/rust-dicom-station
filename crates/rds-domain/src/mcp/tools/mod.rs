@@ -10,6 +10,7 @@
 
 pub mod analysis;
 pub mod archive;
+pub mod breathing;
 pub mod curation;
 pub mod fourd;
 pub mod output;
@@ -162,6 +163,19 @@ registry! {
          along the three axes (wet, hlut) and the Dice of TotalSegmentator's structures \
          (structures). The reference is resampled onto the synthetic CT through reg, or \
          directly when the two share a frame of reference. Returns the numbers and a CSV."),
+
+    // ---- breathing motion ----------------------------------------------
+    "predict_breathing" => (breathing::BreathingArgs, breathing::predict_breathing, true,
+        "Predict a 4DCT from one chest CT: the lung lobes are segmented (TotalSegmentator), a \
+         shape model is fitted to them, MONAI-Physio's respiratory network gives the motion of \
+         the lungs' surface over a breath, and the CT is warped into ten phases, written as CT \
+         series under the output folder and grouped as a 4D group (analyse_motion, \
+         propagate_to_group and export take it). Structures of the CT are carried onto every \
+         phase; name a tumour in moves_with_lungs. It is the average breathing of eleven other \
+         patients given this one's lung shape, PREDICTED, NOT ACQUIRED: never a substitute for a \
+         4DCT when setting a margin. cautions says when a scan is unlike the training data. No \
+         licence is declared for the weights (about 53 MB); they and the lobe model must be \
+         present unless downloads are allowed in the configuration."),
 
     // ---- register and propagate -------------------------------------
     "register" => (register::RegisterArgs, register::register, true,

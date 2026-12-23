@@ -2,7 +2,9 @@
 //! another, as one module of the right panel.
 //!
 //! *Image synthesis* (`synth_win.rs`) makes a synthetic CT from an MR or a
-//! CBCT and files it as a CT series of the study; *DRR* (`drr_win.rs`)
+//! CBCT and files it as a CT series of the study; *Breathing motion*
+//! (`breath_win.rs`) predicts ten phases of a breath from one chest CT and
+//! files them as a 4D group; *DRR* (`drr_win.rs`)
 //! forward-projects a CT onto a flat detector and files the radiograph under
 //! the study's planar images, which the row's planar panes show. They are
 //! foldable sections under one workspace row, the way *Structure auto tools*
@@ -25,23 +27,27 @@ pub(super) struct ImageGen {
 }
 
 impl ViewerApp {
-    /// Is a synthesis, an evaluation or a DRR running?
+    /// Is any of the module's sections running?
     fn generation_busy(&self) -> bool {
-        self.synth_job.is_some() || self.synth_eval_job.is_some() || self.drr_job.is_some()
+        self.synth_job.is_some()
+            || self.synth_eval_job.is_some()
+            || self.breath_job.is_some()
+            || self.drr_job.is_some()
     }
 
-    /// Point both sections at `slot`. The synthesis section's evaluation
+    /// Point the sections at `slot`. The synthesis section's evaluation
     /// reference belonged to the other workspace; the DRR section follows by
     /// itself the next time it is drawn.
     fn generation_retarget(&mut self, slot: usize) {
         self.gen.slot = slot;
+        self.breath.slot = slot;
         if self.synth.slot != slot {
             self.synth.slot = slot;
             self.synth.eval_ref = None;
         }
     }
 
-    /// The whole module: the workspace row, then the two sections.
+    /// The whole module: the workspace row, then the sections.
     pub(super) fn image_generation_section(&mut self, ui: &mut egui::Ui) {
         let title = egui::RichText::new("Image generation").strong();
         if !self.any_volume() {
@@ -50,7 +56,8 @@ impl ViewerApp {
                 .show(ui, |ui| {
                     ui.weak(
                         "Load a workspace with an image volume: a CT to render a \
-                         radiograph from, an MR or a CBCT to synthesize a CT from",
+                         radiograph from or to predict the breathing motion of, an MR or \
+                         a CBCT to synthesize a CT from",
                     );
                 });
             ui.separator();
@@ -75,6 +82,9 @@ impl ViewerApp {
                 egui::CollapsingHeader::new(synth_win::SYNTHESIS.menu_entry())
                     .default_open(false)
                     .show(ui, |ui| self.synthesis_tool(ui));
+                egui::CollapsingHeader::new(breath_win::BREATHING.menu_entry())
+                    .default_open(false)
+                    .show(ui, |ui| self.breathing_tool(ui));
                 egui::CollapsingHeader::new(DRR_TOOL.menu_entry())
                     .default_open(false)
                     .show(ui, |ui| self.drr_section(ui));
@@ -97,5 +107,6 @@ mod tests {
             "☢ Digitally reconstructed radiograph"
         );
         assert_eq!(synth_win::SYNTHESIS.menu_entry(), "🔮 Image synthesis");
+        assert_eq!(breath_win::BREATHING.menu_entry(), "🎞 Breathing motion");
     }
 }

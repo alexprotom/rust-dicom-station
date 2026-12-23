@@ -17,7 +17,8 @@
 //! written against `burn` tensors instead and has its own small operator set
 //! in [`crate::medsam2::ops`]. The convolutional networks written against
 //! `burn` (lungmask, the SegResNets, VISTA-3D) convolve through
-//! [`fastconv`], which hands the CPU backend's work to the U-Net kernels.
+//! [`fastconv`], which hands the CPU backend's work to the U-Net kernels and
+//! turns the GPU's 3-D convolutions into matrix products.
 //!
 //! [`autoseg`]: crate::autoseg
 //! [`segvol`]: crate::segvol

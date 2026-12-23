@@ -487,6 +487,16 @@ fn exercise(policy: PhiPolicy, tag: &str) {
     )
     .unwrap();
 
+    // A breath: refused for want of a model, and with a name that is on
+    // nothing. The lobes come from structures, so nothing is downloaded.
+    for args in [
+        json!({"dataset": "ds1", "series": 1, "lobes": "structures"}),
+        json!({"dataset": "ds1", "series": 1, "lobes": NAME}),
+        json!({"dataset": "ds1", "series": 1, "moves_with_lungs": [NAME]}),
+    ] {
+        assert!(call(c, l, "predict_breathing", args).is_err());
+    }
+
     // Output: the export names folders after the patient under `allow`,
     // and the answer must still be clean.
     let ex = call(

@@ -2936,6 +2936,61 @@ fn params_ui(ui: &mut egui::Ui, id: u32, op: &mut Op, actions: &mut Vec<EdAction
                 |ui| text(ui, &mut p.folder, "sct/{input}", 150.0),
             );
         }
+        Op::PredictBreathing(p) => {
+            f.row_tip(
+                "Phase of the CT",
+                "Percent of the breath the CT was taken in: 0 full inhale, 50 full exhale. 70 \
+                 for a free-breathing CT",
+                |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut p.source_phase)
+                            .range(0.0..=100.0)
+                            .speed(1.0)
+                            .suffix(" %"),
+                    );
+                },
+            );
+            f.row("Lobes", |ui| {
+                let shown = crate::breathing::LobeModel::from_key(&p.lobes)
+                    .map(|m| m.label().to_string())
+                    .unwrap_or_else(|| format!("'{}' (unknown)", p.lobes.trim()));
+                egui::ComboBox::from_id_salt(("lobes", id))
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        for m in crate::breathing::LobeModel::ALL {
+                            if ui.selectable_label(p.lobes == m.key(), m.label()).clicked() {
+                                p.lobes = m.key().to_string();
+                            }
+                        }
+                    });
+            });
+            f.row("", |ui| {
+                ui.checkbox(&mut p.carry, "Carry the CT's structures onto the phases");
+            });
+            f.row_tip(
+                "Moves with lungs",
+                "Structures the lobes leave out but that move with the lungs: a tumour. Names, \
+                 separated by commas",
+                |ui| text(ui, &mut p.moves_with_lungs, "GTV", 150.0),
+            );
+            f.row("", |ui| {
+                ui.checkbox(&mut p.file_lobes, "The lobes as structures of each phase");
+            });
+            f.row("", |ui| {
+                ui.checkbox(&mut p.sliding, "The lungs slide along the chest wall")
+                    .on_hover_text("Off, the ribs and the spine move along with them");
+            });
+            f.row("Compute", |ui| {
+                choice(ui, ("dev", id), &mut p.device, &cat::Device::ALL, |v| {
+                    v.label()
+                });
+            });
+            f.row_tip(
+                "Folder",
+                "Inside the run folder, or an absolute path; {input} is the study's title",
+                |ui| text(ui, &mut p.folder, "breathing/{input}", 150.0),
+            );
+        }
         Op::Posture(p) => posture_form(f, id, p),
         Op::PostureSample(p) => {
             posture_form(f, id, &mut p.model);

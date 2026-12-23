@@ -1047,6 +1047,14 @@ impl ViewerApp {
             self.on_synthesis_done(slot, done);
         }
         if let Some((slot, done)) = poll_tool_job(
+            &mut self.breath_job,
+            ctx,
+            breath_win::BREATHING.name,
+            &mut self.error,
+        ) {
+            self.on_breathing_done(slot, done);
+        }
+        if let Some((slot, done)) = poll_tool_job(
             &mut self.synth_eval_job,
             ctx,
             "Synthetic CT evaluation",

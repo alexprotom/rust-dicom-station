@@ -968,6 +968,78 @@ fn the_body_estimates_step_names_the_weights_it_lacks() {
 }
 
 #[test]
+fn a_predicted_breath_goes_on_to_the_motion_step() {
+    let dir = common::target_dir("test_workflow_steps_breathing");
+    let folder = common::lungs::chest_folder(
+        &dir.join("plan"),
+        ["Lung_LUL", "Lung_LLL", "Lung_RUL", "Lung_RML", "Lung_RLL"],
+    );
+    let mut wf = Workflow::new("breathing");
+    let a = wf.add(load(&folder), "Plan", [0.0, 0.0]);
+    let s = wf.add(Op::SelectImage(SelectImage::default()), "", [200.0, 0.0]);
+    let b = wf.add(
+        Op::PredictBreathing(PredictBreathing {
+            lobes: "structures".into(),
+            moves_with_lungs: "TARGET".into(),
+            file_lobes: false,
+            ..PredictBreathing::default()
+        }),
+        "",
+        [400.0, 0.0],
+    );
+    let t = wf.add(select("TARGET"), "", [400.0, 200.0]);
+    let m = wf.add(
+        Op::Motion(Motion {
+            rigid: false,
+            deformable: false,
+            ..Motion::default()
+        }),
+        "",
+        [600.0, 0.0],
+    );
+    wf.link(a, 0, s, 0);
+    wf.link(s, 0, b, 0);
+    wf.link(b, 0, t, 0);
+    wf.link(t, 0, m, 0);
+    wf.link(b, 0, m, 2);
+    assert!(wf.check().ok(), "{:?}", wf.check().errors);
+    let wf = Workflow::from_json(&wf.to_json()).expect("reads back");
+    // Without the model it says what is missing.
+    let out = run(&wf, &options(&dir, &wf));
+    let why = format!(
+        "{:?} {:?}",
+        out.error,
+        out.records.iter().map(|r| &r.lines).collect::<Vec<_>>()
+    );
+    assert!(!out.ok() && why.contains("downloads are off"), "{why}");
+
+    common::lungs::toy_model(&dir.join("models"));
+    let out = run(&wf, &options(&dir, &wf));
+    assert!(out.ok(), "{:?}", out.error);
+    let study = &out.studies[0].study;
+    assert_eq!(study.series.len(), 11, "the CT and ten phases");
+    assert_eq!(study.fourd_groups.len(), 1);
+    assert_eq!(study.fourd_groups[0].phase_members().len(), 10);
+    let report = out
+        .reports
+        .iter()
+        .find(|r| r.title.starts_with("Predicted breathing"))
+        .expect("the prediction's report");
+    assert!(report.notes[0].contains("not acquired"));
+    assert_eq!(report.tables[0].rows.len(), 10);
+    let target = report.tables[1]
+        .rows
+        .iter()
+        .find(|r| r[0] == "TARGET")
+        .unwrap();
+    let mm: f64 = target[1].parse().unwrap();
+    // From 0 to 90 % of the breath.
+    let want = common::lungs::STROKE.abs() * 0.9;
+    assert!((mm - want).abs() < 0.5, "{mm} mm for {want}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_synthetic_ct_step_makes_an_image_the_next_steps_take() {
     let dir = common::target_dir("test_workflow_steps_sct");
     let folder = phantom(&dir, "plan", 0.0);

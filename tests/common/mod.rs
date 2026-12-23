@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 pub mod fourd;
+pub mod lungs;
 
 use std::path::{Path, PathBuf};
 

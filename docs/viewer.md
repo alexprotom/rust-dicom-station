@@ -394,10 +394,11 @@ The *Modules* menu chooses the right panel's sections, fifteen of them in
 the order they appear, its lines grouped under four headings. **Images**:
 **Image information** (what the displayed series is - see below),
 **Image playback** (the ▶ buttons on the viewports - see below), **Image
-registration**, **Image simulation**, **Image generation** (two sections
+registration**, **Image simulation**, **Image generation** (three sections
 under one workspace row: *Image synthesis*, a synthetic CT from an MR or a
-CBCT - [synthetic-ct.md](synthetic-ct.md) - and *Digitally reconstructed
-radiograph*, radiographs of a CT filed under the planar images -
+CBCT - [synthetic-ct.md](synthetic-ct.md) -, *Breathing motion*, a predicted
+4DCT from one chest CT - [breathing-motion.md](breathing-motion.md) - and
+*Digitally reconstructed radiograph*, radiographs of a CT filed under the planar images -
 [drr.md](drr.md)). **Structures/Segmentations**: the **Structure editor**
 (insert, edit and combine structures - [contours.md](contours.md)), the
 **Structure auto tools** (the body contour and the three segmentation

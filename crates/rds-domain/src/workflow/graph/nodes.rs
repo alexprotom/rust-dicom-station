@@ -40,6 +40,7 @@ use super::exec::{Ctx, Done, RegEntry, Report, RunOptions, Scope, Table, Value};
 use super::{safe_name, Node};
 
 mod body;
+mod breathing;
 mod more;
 mod planar;
 mod posture;
@@ -99,6 +100,7 @@ pub(super) fn run_node(
         Op::ProjectStructures(p_) => planar::project_structures(ctx, node, need(0)?, p_, p),
         Op::PositionedCopy(p_) => setup::positioned_copy(ctx, node, need(0)?, one(1), p_, p),
         Op::SynthesizeCt(p_) => synth::synthesize_ct(ctx, node, need(0)?, p_, p),
+        Op::PredictBreathing(p_) => breathing::predict_breathing(ctx, node, need(0)?, p_, p),
         Op::BodyEstimate(p_) => body::body_estimate(ctx, node, need(0)?, p_, p),
         Op::EvaluateSct(p_) => {
             synth::evaluate_sct(ctx, node, need(0)?, need(1)?, one(2), one(3), p_, p)

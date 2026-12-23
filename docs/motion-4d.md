@@ -7,6 +7,9 @@ drift and correlation, and ITV volumes.
 
 ## 4D groups (`crates/rds-domain/src/fourd/`)
 
+(No 4DCT of the patient? [breathing-motion.md](breathing-motion.md) predicts
+one from a single CT, for trying the workflow, not for margins.)
+
 A 4DCT arrives as one image series per respiratory phase, usually with an
 average and sometimes MIP/MinIP reconstructions beside them; DICOM stores
 no node for the acquisition they form, so the viewer reconstructs one.

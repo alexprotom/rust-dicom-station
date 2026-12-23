@@ -435,6 +435,14 @@ windows, and the label set by modality - `CT_BODY` (the 117 classes),
 Its class ids reach 345, so its output labels are numbered in the order the
 classes are asked for, and the class table says which is which.
 
+Both compute the logits 16 classes at a time and read each piece back before
+the next: over a 192 × 192 × 128 window the logits of 117 classes are 2.2 GB,
+more than a graphics card gives one buffer, a piece 302 MB, and the 48
+feature maps they come from 906 MB. `nv_ctmr_ct` on the bundled 70 % phase
+(24 windows) takes 2.1 minutes on an RTX 4070, in 8.1 GB of its memory (4.1
+minutes in a run that began with 7.8 of the card's 12 GB in use), and 26 to
+30 minutes on an i9-14900K; 4 of 34.9 million voxels differ between the two.
+
 ### FennecSeg
 
 `crates/rds-engines/src/fennec/`, after `fennecseg/inference.py` of the
@@ -513,6 +521,21 @@ run of a model on a new GPU, or at a new patch size, autotunes its kernels
 (10 to 15 s more); the choice is cached in the user's cache folder (`cubecl/autotune`
 there: `%LOCALAPPDATA%\cubecl` on Windows; `target/autotune` when run
 through cargo) and later runs start tuned.
+
+The SegResNet family (MONAI whole body, CT-FM, VISTA-3D, NV-Segment-CTMR)
+convolves through the same matmul (`nn/fastconv.rs`, where it lives), and its
+3 × 3 × 3 stride-2 transposed convolution as one 2 × 2 × 2 convolution with
+eight times the channels and a permutation. A layer whose input is over
+640 MB is padded a few slices at a time and its output written in place, so
+that no copies of either are held. A 192 × 192 × 128 window of
+NV-Segment-CTMR takes 5 s on an RTX 4070 where burn's kernels took 18 s, and
+the labels of the bundled CT are the same, voxel for voxel. What stays with
+burn's direct kernel (the 1 × 1 × 1 convolutions, and all of them under
+`RDS_GPU_CONV=direct`) ends its submission when it is over 4 billion
+multiply-adds, instead of waiting for the 32 kernels burn would put into one:
+Windows resets a graphics card that a single submission keeps busy for two
+seconds, and at that window one such 3 × 3 × 3 convolution takes 0.65 s, the
+last transposed one 1.3 s.
 
 ### Run times
 
@@ -914,9 +937,12 @@ Nature Methods 2021 (<https://doi.org/10.1038/s41592-020-01323-z>).
   network did not run on it; the text after the colon is what the backend
   said (often a buffer larger than the GPU allows: a phone or tablet GPU
   binds far less memory at once than a desktop one). The CPU runs the same
-  networks. When an nnU-Net model (TotalSegmentator and the like) runs out
-  of GPU memory under *Auto*, the run goes on on the CPU by itself and the
-  device it names says so.
+  networks. When an nnU-Net model (TotalSegmentator and the like), a
+  FennecSeg model, VISTA-3D or NV-Segment-CTMR runs out of GPU memory under
+  *Auto*, the run goes on on the CPU by itself and the device it names says
+  so. *"Parent device is lost"* is the driver having reset the card, on
+  Windows after two seconds in one submission ([above](#compute-engines));
+  the GPU then stays unusable until the program is started again.
 * **A second run ran out of GPU memory where the first did not** (before
   0.12.9) - every run left the memory of the threads it ran on held on the
   GPU; the memory of a thread that ended is now given back by the next one
